@@ -4,7 +4,10 @@
 #   make vmlinux   generate bpf/vmlinux.h from the running kernel's BTF
 #   make generate  run bpf2go to compile the eBPF C and emit Go bindings
 #   make build     build the kguard binary into ./bin/kguard
-#   make rules     validate the default rules
+#   make test      run unit tests and replay test suite
+#   make validate  validate all shipped YAML rulesets
+#   make bench     run pipeline & memory-bound benchmarks
+#   make demo      spin up a 60s kind cluster demo
 #   make clean     remove generated and built artifacts
 
 BPFTOOL ?= bpftool
@@ -19,14 +22,12 @@ BIN := bin/kguard
 .PHONY: all
 all: build
 
-# Generate vmlinux.h (CO-RE kernel type definitions) from the live kernel BTF.
 bpf/vmlinux.h:
 	$(BPFTOOL) btf dump file /sys/kernel/btf/vmlinux format c > bpf/vmlinux.h
 
 .PHONY: vmlinux
 vmlinux: bpf/vmlinux.h
 
-# Compile the eBPF object and generate Go bindings (kguard_bpf*.go/.o).
 .PHONY: generate
 generate: bpf/vmlinux.h
 	$(GO) generate ./...
@@ -37,11 +38,33 @@ build: generate
 	CGO_ENABLED=0 $(GO) build $(LDFLAGS) -o $(BIN) ./cmd/kguard
 	@echo "built $(BIN) ($(VERSION))"
 
-.PHONY: rules
-rules: build
-	$(BIN) rules test -rules rules/default.yaml
+.PHONY: validate
+validate: build
+	$(BIN) rules validate -rules rules/default.yaml,rules/compliance-cis.yaml
 
-# Convenience: run the monitor (needs root).
+.PHONY: test
+test: build
+	$(GO) test -race ./...
+	$(BIN) rules validate -rules rules/default.yaml,rules/compliance-cis.yaml
+	$(BIN) rules test -rules rules/default.yaml --replay testdata/attack_replay.jsonl --expect testdata/attack_expect.yaml
+	$(BIN) rules test -rules rules/default.yaml --replay testdata/benign_replay.jsonl --expect testdata/benign_expect.yaml
+
+.PHONY: bench
+bench:
+	$(GO) test -v ./test/... -run TestHighLoad50kEventsMemoryBounded
+	$(GO) test -bench=. -benchmem ./test/...
+
+.PHONY: demo
+demo:
+	./scripts/demo-kind.sh
+
+.PHONY: e2e-kind
+e2e-kind:
+	./scripts/e2e-kind.sh
+
+.PHONY: rules
+rules: validate
+
 .PHONY: run
 run: build
 	sudo $(BIN) run -rules rules/default.yaml

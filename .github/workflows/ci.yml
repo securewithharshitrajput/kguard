@@ -16,8 +16,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang llvm libbpf-dev libelf-dev
 
-      # The runner's /usr/sbin/bpftool is a kernel-version wrapper that fails on
-      # the Azure kernel, so build a self-contained bpftool from source instead.
       - name: Build bpftool from source
         run: |
           git clone --recurse-submodules --depth 1 https://github.com/libbpf/bpftool.git /tmp/bpftool
@@ -38,8 +36,14 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      - name: Unit tests (race)
+        run: go test -race ./...
+
       - name: Build
         run: make build
 
-      - name: Validate rules
-        run: ./bin/kguard rules test -rules rules/default.yaml
+      - name: Validate & replay rules
+        run: |
+          ./bin/kguard rules validate -rules rules/default.yaml,rules/compliance-cis.yaml
+          ./bin/kguard rules test -rules rules/default.yaml --replay testdata/attack_replay.jsonl --expect testdata/attack_expect.yaml
+          ./bin/kguard rules test -rules rules/default.yaml --replay testdata/benign_replay.jsonl --expect testdata/benign_expect.yaml

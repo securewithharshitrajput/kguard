@@ -1,13 +1,15 @@
-// Package rules implements a small YAML-driven detection engine. Each rule
-// describes a condition over a single event; Match returns every rule that
-// fires for a given event. Rules are data, not code, so analysts can add
-// detections without recompiling.
+// Package rules implements a YAML-driven detection engine supporting both
+// stateless single-event rules and stateful v2 sequence/threshold/graph rules.
 package rules
 
 import (
+	"bytes"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/harry/kguard/internal/events"
 	"gopkg.in/yaml.v3"
@@ -23,30 +25,96 @@ const (
 	SevCritical Severity = "critical"
 )
 
-// Match is the condition block of a rule. All populated fields must be
+// MatchSpec is the condition block of a rule. All populated fields must be
 // satisfied (logical AND). Within a field, a list means "any of" (OR).
 type MatchSpec struct {
-	Event       string   `yaml:"event"`        // exec|exit|connect|accept|file ("" = any)
-	Comm        []string `yaml:"comm"`         // process name is one of these
-	ParentComm  []string `yaml:"parent_comm"`  // parent name is one of these
-	Ancestor    []string `yaml:"ancestor"`     // any ancestor name is one of these
-	User        []string `yaml:"user"`         // username is one of these
-	NotUser     []string `yaml:"not_user"`     // username is none of these
-	FilePrefix  []string `yaml:"file_prefix"`  // filename starts with one of these
-	FileContains []string `yaml:"file_contains"` // filename contains one of these
-	ArgsContains []string `yaml:"args_contains"` // any arg contains one of these
-	DstPort     []uint16 `yaml:"dst_port"`     // destination port is one of these
-	MinUID      *uint32  `yaml:"min_uid"`      // uid >= this (nil = no bound)
-	MaxUID      *uint32  `yaml:"max_uid"`      // uid <= this (nil = no bound)
+	Event           string   `yaml:"event"`
+	Comm            []string `yaml:"comm"`
+	NotComm         []string `yaml:"not_comm"`
+	ParentComm      []string `yaml:"parent_comm"`
+	NotParentComm   []string `yaml:"not_parent_comm"`
+	Ancestor        []string `yaml:"ancestor"`
+	NotAncestor     []string `yaml:"not_ancestor"`
+	User            []string `yaml:"user"`
+	NotUser         []string `yaml:"not_user"`
+	FilePrefix      []string `yaml:"file_prefix"`
+	NotFilePrefix   []string `yaml:"not_file_prefix"`
+	FileContains    []string `yaml:"file_contains"`
+	NotFileContains []string `yaml:"not_file_contains"`
+	ArgsContains    []string `yaml:"args_contains"`
+	DstPort         []uint16 `yaml:"dst_port"`
+	NotDstPort      []uint16 `yaml:"not_dst_port"`
+	SrcIP           []string `yaml:"src_ip"`
+	DstIP           []string `yaml:"dst_ip"`
+	DstCIDR         []string `yaml:"dst_cidr"`
+	NotDstCIDR      []string `yaml:"not_dst_cidr"`
+	Op              []string `yaml:"op"`
+	TargetUID       *uint32  `yaml:"target_uid"`
+	TargetPID       *uint32  `yaml:"target_pid"`
+	MinUID          *uint32  `yaml:"min_uid"`
+	MaxUID          *uint32  `yaml:"max_uid"`
+	ContainerOnly   *bool    `yaml:"container_only"`
+	Namespace       []string `yaml:"namespace"`
+
+	// Pre-parsed CIDRs populated at compile time.
+	dstNets    []*net.IPNet
+	notDstNets []*net.IPNet
 }
 
-// Rule is one detection.
+// SequenceStep is one stage in a multi-step stateful sequence rule.
+type SequenceStep struct {
+	As    string    `yaml:"as"`
+	Match MatchSpec `yaml:"match"`
+}
+
+// SequenceSpec defines an ordered sequence of events within a time window.
+type SequenceSpec struct {
+	Within  string         `yaml:"within"`
+	GroupBy string         `yaml:"group_by"` // pid | ppid | ancestry_root | container | uid | comm
+	Steps   []SequenceStep `yaml:"steps"`
+
+	withinDur time.Duration
+}
+
+// ThresholdSpec defines a count or distinct-value aggregation over a sliding window.
+type ThresholdSpec struct {
+	Match    MatchSpec `yaml:"match"`
+	Count    int       `yaml:"count"`    // fires when >= Count (or > Count if StrictGT)
+	StrictGT bool      `yaml:"gt"`       // when true, requires strictly > Count
+	Window   string    `yaml:"window"`   // e.g. "10s"
+	GroupBy  string    `yaml:"group_by"` // pid | uid | comm | container | src_ip | global
+	Distinct string    `yaml:"distinct"` // "" | dst_port | dst_ip | filename | comm
+
+	windowDur time.Duration
+}
+
+// GraphPatternSpec defines a deterministic attack-chain pattern evaluated
+// against the causal provenance graph.
+type GraphPatternSpec struct {
+	Chain      []string `yaml:"chain"`       // e.g. ["container", "shell", "file", "network_endpoint"]
+	FilePrefix []string `yaml:"file_prefix"` // sensitive file prefixes touched in the chain
+	ExternalIP bool     `yaml:"external_ip"` // require non-RFC1918/non-loopback destination
+	MaxDepth   int      `yaml:"max_depth"`   // max causal hops (default 6)
+}
+
+// Rule is one detection (single-event, sequence, threshold, or graph pattern).
 type Rule struct {
-	ID          string    `yaml:"id"`
-	Description string    `yaml:"description"`
-	Severity    Severity  `yaml:"severity"`
-	Mitre       string    `yaml:"mitre"`
-	Match       MatchSpec `yaml:"match"`
+	ID           string            `yaml:"id"`
+	Description  string            `yaml:"description"`
+	Severity     Severity          `yaml:"severity"`
+	Mitre        string            `yaml:"mitre"`
+	Compliance   []string          `yaml:"compliance"`
+	Tags         []string          `yaml:"tags"`
+	Namespaces   []string          `yaml:"namespaces"`
+	Match        MatchSpec         `yaml:"match"`
+	Sequence     *SequenceSpec     `yaml:"sequence"`
+	Threshold    *ThresholdSpec    `yaml:"threshold"`
+	GraphPattern *GraphPatternSpec `yaml:"graph_pattern"`
+}
+
+// HasSingleMatch reports whether the rule defines a single-event MatchSpec.
+func (r *Rule) HasSingleMatch() bool {
+	return r.Sequence == nil && r.Threshold == nil && r.GraphPattern == nil
 }
 
 // Set is a compiled, loaded collection of rules.
@@ -58,54 +126,183 @@ type ruleFile struct {
 	Rules []Rule `yaml:"rules"`
 }
 
-// Load reads rules from one or more YAML files and validates them.
+// Load reads rules from one or more YAML files, validates them strictly, and compiles helpers.
 func Load(paths ...string) (*Set, error) {
+	s, err := LoadRaw(paths...)
+	if err != nil {
+		return nil, err
+	}
+	rep := s.Validate()
+	if len(rep.Errors) > 0 {
+		return nil, fmt.Errorf("rule validation failed: %s", rep.Errors[0].String())
+	}
+	if err := s.compile(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// LoadRaw parses rule files without failing on validation errors so `rules validate`
+// can inspect and print every issue in one pass.
+func LoadRaw(paths ...string) (*Set, error) {
 	s := &Set{}
 	for _, p := range paths {
 		data, err := os.ReadFile(p)
 		if err != nil {
 			return nil, fmt.Errorf("read rules %s: %w", p, err)
 		}
-		var rf ruleFile
-		if err := yaml.Unmarshal(data, &rf); err != nil {
+		rf, err := parseRuleYAML(data)
+		if err != nil {
 			return nil, fmt.Errorf("parse rules %s: %w", p, err)
 		}
 		s.rules = append(s.rules, rf.Rules...)
 	}
-	if err := s.validate(); err != nil {
-		return nil, err
+	for i := range s.rules {
+		if s.rules[i].Severity == "" {
+			s.rules[i].Severity = SevMedium
+		}
 	}
 	return s, nil
 }
 
-func (s *Set) validate() error {
-	seen := make(map[string]bool)
-	for i, r := range s.rules {
-		if r.ID == "" {
-			return fmt.Errorf("rule #%d has no id", i)
+const maxRuleYAMLBytes = 4 << 20 // 4 MiB safety cap against oversized/billion-laughs inputs
+
+func parseRuleYAML(data []byte) (ruleFile, error) {
+	var rf ruleFile
+	if len(data) > maxRuleYAMLBytes {
+		return rf, fmt.Errorf("rule YAML exceeds %d bytes", maxRuleYAMLBytes)
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return rf, nil
+	}
+	var nodeCheck struct {
+		Rules []yaml.Node `yaml:"rules"`
+	}
+	if err := yaml.Unmarshal(data, &nodeCheck); err == nil {
+		for i, n := range nodeCheck.Rules {
+			if n.Kind == yaml.ScalarNode && n.Tag == "!!null" {
+				return rf, fmt.Errorf("line %d: rule #%d cannot be null", n.Line, i)
+			}
 		}
-		if seen[r.ID] {
-			return fmt.Errorf("duplicate rule id %q", r.ID)
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&rf); err != nil && err != io.EOF {
+		return rf, err
+	}
+	return rf, nil
+}
+
+func (s *Set) compile() error {
+	for i := range s.rules {
+		r := &s.rules[i]
+		if err := compileMatch(&r.Match); err != nil {
+			return fmt.Errorf("rule %q: %w", r.ID, err)
 		}
-		seen[r.ID] = true
-		switch r.Severity {
-		case SevLow, SevMedium, SevHigh, SevCritical:
-		case "":
-			s.rules[i].Severity = SevMedium
-		default:
-			return fmt.Errorf("rule %q has invalid severity %q", r.ID, r.Severity)
+		if r.Sequence != nil {
+			d, err := time.ParseDuration(r.Sequence.Within)
+			if err != nil {
+				return fmt.Errorf("rule %q sequence.within: %w", r.ID, err)
+			}
+			r.Sequence.withinDur = d
+			if r.Sequence.GroupBy == "" {
+				r.Sequence.GroupBy = "pid"
+			}
+			for j := range r.Sequence.Steps {
+				if err := compileMatch(&r.Sequence.Steps[j].Match); err != nil {
+					return fmt.Errorf("rule %q step %d: %w", r.ID, j, err)
+				}
+			}
+		}
+		if r.Threshold != nil {
+			d, err := time.ParseDuration(r.Threshold.Window)
+			if err != nil {
+				return fmt.Errorf("rule %q threshold.window: %w", r.ID, err)
+			}
+			r.Threshold.windowDur = d
+			if r.Threshold.GroupBy == "" {
+				r.Threshold.GroupBy = "pid"
+			}
+			if err := compileMatch(&r.Threshold.Match); err != nil {
+				return fmt.Errorf("rule %q threshold: %w", r.ID, err)
+			}
+		}
+		if r.GraphPattern != nil && r.GraphPattern.MaxDepth <= 0 {
+			r.GraphPattern.MaxDepth = 6
 		}
 	}
 	return nil
 }
 
+func compileMatch(m *MatchSpec) error {
+	for _, c := range m.DstCIDR {
+		_, ipNet, err := net.ParseCIDR(c)
+		if err != nil {
+			return fmt.Errorf("invalid dst_cidr %q: %w", c, err)
+		}
+		m.dstNets = append(m.dstNets, ipNet)
+	}
+	for _, c := range m.NotDstCIDR {
+		_, ipNet, err := net.ParseCIDR(c)
+		if err != nil {
+			return fmt.Errorf("invalid not_dst_cidr %q: %w", c, err)
+		}
+		m.notDstNets = append(m.notDstNets, ipNet)
+	}
+	return nil
+}
+
+// Rules returns a copy of the loaded rules slice.
+func (s *Set) Rules() []Rule {
+	out := make([]Rule, len(s.rules))
+	copy(out, s.rules)
+	return out
+}
+
 // Len returns the number of loaded rules.
 func (s *Set) Len() int { return len(s.rules) }
 
-// Match returns all rules that fire for e.
+// FilePrefixes returns distinct file_prefix entries from single-event, sequence,
+// and threshold rules so the loader can push them to the in-kernel openat filter.
+func (s *Set) FilePrefixes() []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(m *MatchSpec) {
+		if m.Event != "" && m.Event != "file" {
+			return
+		}
+		for _, p := range m.FilePrefix {
+			if p != "" && !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+			}
+		}
+	}
+	for i := range s.rules {
+		r := &s.rules[i]
+		add(&r.Match)
+		if r.Sequence != nil {
+			for j := range r.Sequence.Steps {
+				add(&r.Sequence.Steps[j].Match)
+			}
+		}
+		if r.Threshold != nil {
+			add(&r.Threshold.Match)
+		}
+	}
+	return out
+}
+
+// Match evaluates only stateless single-event rules (preserved for compatibility).
 func (s *Set) Match(e *events.Event) []Rule {
 	var hits []Rule
 	for _, r := range s.rules {
+		if !r.HasSingleMatch() {
+			continue
+		}
+		if !namespaceAllowed(r.Namespaces, e.Namespace) {
+			continue
+		}
 		if matches(&r.Match, e) {
 			hits = append(hits, r)
 		}
@@ -113,17 +310,45 @@ func (s *Set) Match(e *events.Event) []Rule {
 	return hits
 }
 
-func matches(m *MatchSpec, e *events.Event) bool {
-	if m.Event != "" && m.Event != e.Kind.String() {
+func namespaceAllowed(allowed []string, ns string) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	if ns == "" {
 		return false
 	}
+	return containsFold(allowed, ns)
+}
+
+func matches(m *MatchSpec, e *events.Event) bool {
+	if m.Event != "" && !strings.EqualFold(m.Event, e.Kind.String()) {
+		return false
+	}
+	if len(m.Namespace) > 0 && !containsFold(m.Namespace, e.Namespace) {
+		return false
+	}
+	if m.ContainerOnly != nil {
+		inContainer := e.ContainerID != ""
+		if *m.ContainerOnly != inContainer {
+			return false
+		}
+	}
 	if len(m.Comm) > 0 && !containsFold(m.Comm, e.Comm) {
+		return false
+	}
+	if len(m.NotComm) > 0 && containsFold(m.NotComm, e.Comm) {
 		return false
 	}
 	if len(m.ParentComm) > 0 && !containsFold(m.ParentComm, e.ParentComm) {
 		return false
 	}
+	if len(m.NotParentComm) > 0 && containsFold(m.NotParentComm, e.ParentComm) {
+		return false
+	}
 	if len(m.Ancestor) > 0 && !anyInFold(m.Ancestor, e.Ancestry) {
+		return false
+	}
+	if len(m.NotAncestor) > 0 && anyInFold(m.NotAncestor, e.Ancestry) {
 		return false
 	}
 	if len(m.User) > 0 && !containsFold(m.User, e.Username) {
@@ -135,13 +360,43 @@ func matches(m *MatchSpec, e *events.Event) bool {
 	if len(m.FilePrefix) > 0 && !hasAnyPrefix(e.Filename, m.FilePrefix) {
 		return false
 	}
+	if len(m.NotFilePrefix) > 0 && hasAnyPrefix(e.Filename, m.NotFilePrefix) {
+		return false
+	}
 	if len(m.FileContains) > 0 && !containsAny(e.Filename, m.FileContains) {
+		return false
+	}
+	if len(m.NotFileContains) > 0 && containsAny(e.Filename, m.NotFileContains) {
 		return false
 	}
 	if len(m.ArgsContains) > 0 && !argsContainAny(e.Args, m.ArgsContains) {
 		return false
 	}
 	if len(m.DstPort) > 0 && !portIn(m.DstPort, e.Dport) {
+		return false
+	}
+	if len(m.NotDstPort) > 0 && portIn(m.NotDstPort, e.Dport) {
+		return false
+	}
+	if len(m.SrcIP) > 0 && (e.SrcIP == nil || !containsFold(m.SrcIP, e.SrcIP.String())) {
+		return false
+	}
+	if len(m.DstIP) > 0 && (e.DstIP == nil || !containsFold(m.DstIP, e.DstIP.String())) {
+		return false
+	}
+	if len(m.dstNets) > 0 && !ipInNets(e.DstIP, m.dstNets) {
+		return false
+	}
+	if len(m.notDstNets) > 0 && ipInNets(e.DstIP, m.notDstNets) {
+		return false
+	}
+	if len(m.Op) > 0 && !containsFold(m.Op, e.Op) {
+		return false
+	}
+	if m.TargetUID != nil && e.TargetUid != *m.TargetUID {
+		return false
+	}
+	if m.TargetPID != nil && e.TargetPid != *m.TargetPID {
 		return false
 	}
 	if m.MinUID != nil && e.Uid < *m.MinUID {
@@ -151,6 +406,18 @@ func matches(m *MatchSpec, e *events.Event) bool {
 		return false
 	}
 	return true
+}
+
+func ipInNets(ip net.IP, nets []*net.IPNet) bool {
+	if ip == nil {
+		return false
+	}
+	for _, n := range nets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 func containsFold(list []string, v string) bool {

@@ -1,17 +1,16 @@
-# kguard default detection rules.
+# kguard default detection rules (DSL v1 + v2).
 #
-# Each rule tests a single event. Within a field, a list means "any of" (OR);
-# across fields, all populated conditions must hold (AND). Rules reference
-# MITRE ATT&CK technique IDs so alerts map onto a standard taxonomy.
-#
-# Add your own rules here - no recompile needed. Validate with:
-#   kguard rules test -rules rules/default.yaml
+# Validate scoping and syntax:
+#   kguard rules validate -rules rules/default.yaml
+# Unit-test with replay:
+#   kguard rules test -rules rules/default.yaml --replay testdata/attack_replay.jsonl --expect testdata/attack_expect.yaml
 
 rules:
   - id: webserver-spawns-shell
     description: A web server process launched an interactive shell (possible web shell / RCE).
     severity: high
     mitre: T1505.003
+    compliance: [CIS-5.7.3, NSA-CISA-PrivExec, SOC2-CC7.2]
     match:
       event: exec
       parent_comm: [nginx, apache2, httpd, php-fpm, php, tomcat, node]
@@ -21,6 +20,7 @@ rules:
     description: A program was executed from a world-writable temp directory.
     severity: high
     mitre: T1059
+    compliance: [CIS-5.7.3, NSA-CISA-PrivExec]
     match:
       event: exec
       file_prefix:
@@ -33,6 +33,7 @@ rules:
     description: A shell process opened an outbound network connection (possible reverse shell).
     severity: high
     mitre: T1059.004
+    compliance: [CIS-5.3.2, NSA-CISA-Network]
     match:
       event: connect
       comm: [sh, bash, dash, zsh, ash, ncat, nc, socat]
@@ -41,6 +42,7 @@ rules:
     description: A download tool was invoked with arguments that pipe into a shell.
     severity: high
     mitre: T1105
+    compliance: [CIS-5.7.3, NSA-CISA-PrivExec]
     match:
       event: exec
       comm: [curl, wget]
@@ -50,6 +52,7 @@ rules:
     description: A non-system process opened /etc/shadow (credential dumping).
     severity: critical
     mitre: T1003.008
+    compliance: [CIS-5.7.3, NSA-CISA-CredAccess, PCI-DSS-11.5]
     match:
       event: file
       file_prefix: [/etc/shadow]
@@ -59,6 +62,7 @@ rules:
     description: A process touched an SSH authorized_keys file (possible backdoor).
     severity: high
     mitre: T1098.004
+    compliance: [NSA-CISA-CredAccess, PCI-DSS-11.5]
     match:
       event: file
       file_contains: [/.ssh/authorized_keys]
@@ -67,6 +71,7 @@ rules:
     description: A process wrote to a cron or systemd location (persistence).
     severity: medium
     mitre: T1053
+    compliance: [PCI-DSS-11.5, SOC2-CC7.2]
     match:
       event: file
       file_prefix:
@@ -79,6 +84,7 @@ rules:
     description: Outbound connection to a port commonly used by crypto-mining pools.
     severity: medium
     mitre: T1496
+    compliance: [CIS-5.3.2, NSA-CISA-Network]
     match:
       event: connect
       dst_port: [3333, 4444, 5555, 7777, 14444, 45560]
@@ -87,6 +93,7 @@ rules:
     description: Known reconnaissance / offensive tooling executed on the host.
     severity: medium
     mitre: T1046
+    compliance: [SOC2-CC7.2]
     match:
       event: exec
       comm: [nmap, masscan, nikto, hydra, sqlmap, linpeas, pspy]
@@ -95,6 +102,151 @@ rules:
     description: A process executed from a deleted binary or an anonymous memory fd (fileless).
     severity: high
     mitre: T1620
+    compliance: [NSA-CISA-PrivExec]
     match:
       event: exec
       file_contains: ["(deleted)", "memfd:"]
+
+  - id: mount-host-escape
+    description: Mount syscall invoked inside a container or targeting sensitive host paths.
+    severity: critical
+    mitre: T1611
+    compliance: [CIS-5.2.1, NSA-CISA-PrivExec]
+    match:
+      event: mount
+      container_only: true
+
+  - id: ptrace-credential-theft
+    description: Process inspection or cross-process memory read via ptrace/process_vm_readv.
+    severity: high
+    mitre: T1055.008
+    compliance: [CIS-5.2.5, NSA-CISA-CredAccess]
+    match:
+      event: ptrace
+      op: [ptrace, process_vm_readv]
+
+  - id: priv-escalation-setuid-root
+    description: Process called setuid(0) or setgid(0) or capset from non-root context.
+    severity: high
+    mitre: T1548
+    compliance: [CIS-5.2.5, NSA-CISA-PrivExec]
+    match:
+      event: priv
+      op: [setuid, setgid, capset]
+      min_uid: 1000
+
+  - id: bpf-syscall-activity
+    description: External process invoked bpf() syscall (load/attach/detach/pin).
+    severity: high
+    mitre: T1562.001
+    compliance: [NSA-CISA-SensorIntegrity]
+    match:
+      event: bpf
+      op: [BPF_PROG_LOAD, BPF_PROG_DETACH, BPF_LINK_DETACH, BPF_OBJ_PIN]
+
+  # --- DSL v2 stateful & provenance rules ----------------------------------
+
+  - id: tmp-exec-then-external-connect
+    description: Program executed from temp directory followed by non-standard outbound connection.
+    severity: critical
+    mitre: T1059
+    compliance: [NSA-CISA-PrivExec, NSA-CISA-Network]
+    sequence:
+      within: 30s
+      group_by: pid
+      steps:
+        - as: staged_exec
+          match:
+            event: exec
+            file_prefix: [/tmp/, /dev/shm/, /var/tmp/]
+        - as: c2_egress
+          match:
+            event: connect
+            not_dst_cidr: [127.0.0.0/8]
+            not_dst_port: [80, 443, 53]
+
+  - id: outbound-port-scan
+    description: Single process probed > 10 distinct destination ports within 10s.
+    severity: high
+    mitre: T1046
+    compliance: [CIS-5.3.2, NSA-CISA-Network]
+    threshold:
+      count: 10
+      gt: true
+      window: 10s
+      group_by: pid
+      distinct: dst_port
+      match:
+        event: connect
+
+  - id: credential-dump-exfil-chain
+    description: Container shell accessed /etc/shadow and connected to an external IP.
+    severity: critical
+    mitre: T1003.008
+    compliance: [CIS-5.7.3, NSA-CISA-CredAccess]
+    graph_pattern:
+      chain: [container, shell, file, network_endpoint]
+      file_prefix: [/etc/shadow]
+      external_ip: true
+      max_depth: 6
+
+  # --- Priority 3 additions (5 container-matrix gaps via existing hooks) ----
+
+  - id: deploy-container-from-workload
+    description: Containerized workload invoked a container runtime CLI (possible container breakout or shadow container).
+    severity: high
+    mitre: T1610
+    compliance: [CIS-5.2.1, NSA-CISA-PrivExec]
+    match:
+      event: exec
+      container_only: true
+      comm: [docker, podman, nerdctl, ctr, crictl, kubectl]
+      args_contains: ["run", "create", "exec"]
+
+  - id: exec-systemd-service-manipulation
+    description: Containerized process invoked systemctl to start/enable/reload services.
+    severity: high
+    mitre: T1543.002
+    compliance: [CIS-5.7.3, NSA-CISA-PrivExec]
+    match:
+      event: exec
+      container_only: true
+      comm: [systemctl]
+      args_contains: ["enable", "start", "daemon-reload"]
+
+  - id: ld-preload-hijack
+    description: Process opened /etc/ld.so.preload or /etc/ld.so.conf (shared library injection).
+    severity: high
+    mitre: T1574.006
+    compliance: [PCI-DSS-11.5, SOC2-CC7.2]
+    match:
+      event: file
+      file_prefix: [/etc/ld.so.preload, /etc/ld.so.conf]
+
+  - id: read-k8s-serviceaccount-token
+    description: Non-control-plane process read the pod Kubernetes ServiceAccount token.
+    severity: medium
+    mitre: T1552.007
+    compliance: [CIS-5.7.3, NSA-CISA-CredAccess]
+    match:
+      event: file
+      file_prefix: [/var/run/secrets/kubernetes.io/serviceaccount/token]
+      not_comm: [kubelet, kguard, coredns, kube-proxy]
+
+  - id: wget-curl-drop-to-tmp
+    description: Download tool executed and wrote/opened a path under a temp directory within 20s.
+    severity: high
+    mitre: T1105
+    compliance: [NSA-CISA-PrivExec, SOC2-CC7.2]
+    sequence:
+      within: 20s
+      group_by: pid
+      steps:
+        - as: downloader_exec
+          match:
+            event: exec
+            comm: [curl, wget]
+        - as: tmp_drop
+          match:
+            event: file
+            file_prefix: [/tmp/, /dev/shm/, /var/tmp/]

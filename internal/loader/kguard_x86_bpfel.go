@@ -13,22 +13,45 @@ import (
 )
 
 type kguardEvent struct {
-	Kind     uint8
-	Pad      [3]uint8
-	Pid      uint32
-	Ppid     uint32
-	Uid      uint32
-	Gid      uint32
-	ExitCode uint32
-	TsNs     uint64
-	Saddr    uint32
-	Daddr    uint32
-	Sport    uint16
-	Dport    uint16
-	Comm     [16]int8
-	Filename [256]int8
-	Args     [256]int8
-	_        [4]byte
+	Kind      uint8
+	SubKind   uint8
+	Pad       [2]uint8
+	Pid       uint32
+	Ppid      uint32
+	Uid       uint32
+	Gid       uint32
+	ExitCode  uint32
+	TsNs      uint64
+	Flags     uint64
+	Saddr     uint32
+	Daddr     uint32
+	Sport     uint16
+	Dport     uint16
+	TargetPid uint32
+	TargetUid uint32
+	AuxId     uint32
+	Comm      [16]int8
+	Filename  [256]int8
+	Args      [256]int8
+	Target    [128]int8
+}
+
+type kguardKguardConfig struct {
+	SelfPid       uint32
+	FilterLevel   uint32
+	FilterOpenAll uint32
+	NumPrefixes   uint32
+}
+
+type kguardKguardStats struct {
+	Received [12]uint64
+	Dropped  uint64
+	Filtered uint64
+}
+
+type kguardPathPrefix struct {
+	Len    uint32
+	Prefix [60]int8
 }
 
 // loadKguard returns the embedded CollectionSpec for kguard.
@@ -72,18 +95,31 @@ type kguardSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type kguardProgramSpecs struct {
-	HandleAccept  *ebpf.ProgramSpec `ebpf:"handle_accept"`
-	HandleConnect *ebpf.ProgramSpec `ebpf:"handle_connect"`
-	HandleExec    *ebpf.ProgramSpec `ebpf:"handle_exec"`
-	HandleExit    *ebpf.ProgramSpec `ebpf:"handle_exit"`
+	HandleAccept         *ebpf.ProgramSpec `ebpf:"handle_accept"`
+	HandleBpf            *ebpf.ProgramSpec `ebpf:"handle_bpf"`
+	HandleCapset         *ebpf.ProgramSpec `ebpf:"handle_capset"`
+	HandleConnect        *ebpf.ProgramSpec `ebpf:"handle_connect"`
+	HandleExec           *ebpf.ProgramSpec `ebpf:"handle_exec"`
+	HandleExit           *ebpf.ProgramSpec `ebpf:"handle_exit"`
+	HandleMount          *ebpf.ProgramSpec `ebpf:"handle_mount"`
+	HandleOpenat         *ebpf.ProgramSpec `ebpf:"handle_openat"`
+	HandleOpenat2        *ebpf.ProgramSpec `ebpf:"handle_openat2"`
+	HandleProcessVmReadv *ebpf.ProgramSpec `ebpf:"handle_process_vm_readv"`
+	HandlePtrace         *ebpf.ProgramSpec `ebpf:"handle_ptrace"`
+	HandleSetgid         *ebpf.ProgramSpec `ebpf:"handle_setgid"`
+	HandleSetuid         *ebpf.ProgramSpec `ebpf:"handle_setuid"`
+	HandleUmount         *ebpf.ProgramSpec `ebpf:"handle_umount"`
 }
 
 // kguardMapSpecs contains maps before they are loaded into the kernel.
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type kguardMapSpecs struct {
-	Events  *ebpf.MapSpec `ebpf:"events"`
-	Scratch *ebpf.MapSpec `ebpf:"scratch"`
+	ConfigMap     *ebpf.MapSpec `ebpf:"config_map"`
+	Events        *ebpf.MapSpec `ebpf:"events"`
+	FilePrefixMap *ebpf.MapSpec `ebpf:"file_prefix_map"`
+	Scratch       *ebpf.MapSpec `ebpf:"scratch"`
+	StatsMap      *ebpf.MapSpec `ebpf:"stats_map"`
 }
 
 // kguardObjects contains all objects after they have been loaded into the kernel.
@@ -105,14 +141,20 @@ func (o *kguardObjects) Close() error {
 //
 // It can be passed to loadKguardObjects or ebpf.CollectionSpec.LoadAndAssign.
 type kguardMaps struct {
-	Events  *ebpf.Map `ebpf:"events"`
-	Scratch *ebpf.Map `ebpf:"scratch"`
+	ConfigMap     *ebpf.Map `ebpf:"config_map"`
+	Events        *ebpf.Map `ebpf:"events"`
+	FilePrefixMap *ebpf.Map `ebpf:"file_prefix_map"`
+	Scratch       *ebpf.Map `ebpf:"scratch"`
+	StatsMap      *ebpf.Map `ebpf:"stats_map"`
 }
 
 func (m *kguardMaps) Close() error {
 	return _KguardClose(
+		m.ConfigMap,
 		m.Events,
+		m.FilePrefixMap,
 		m.Scratch,
+		m.StatsMap,
 	)
 }
 
@@ -120,18 +162,38 @@ func (m *kguardMaps) Close() error {
 //
 // It can be passed to loadKguardObjects or ebpf.CollectionSpec.LoadAndAssign.
 type kguardPrograms struct {
-	HandleAccept  *ebpf.Program `ebpf:"handle_accept"`
-	HandleConnect *ebpf.Program `ebpf:"handle_connect"`
-	HandleExec    *ebpf.Program `ebpf:"handle_exec"`
-	HandleExit    *ebpf.Program `ebpf:"handle_exit"`
+	HandleAccept         *ebpf.Program `ebpf:"handle_accept"`
+	HandleBpf            *ebpf.Program `ebpf:"handle_bpf"`
+	HandleCapset         *ebpf.Program `ebpf:"handle_capset"`
+	HandleConnect        *ebpf.Program `ebpf:"handle_connect"`
+	HandleExec           *ebpf.Program `ebpf:"handle_exec"`
+	HandleExit           *ebpf.Program `ebpf:"handle_exit"`
+	HandleMount          *ebpf.Program `ebpf:"handle_mount"`
+	HandleOpenat         *ebpf.Program `ebpf:"handle_openat"`
+	HandleOpenat2        *ebpf.Program `ebpf:"handle_openat2"`
+	HandleProcessVmReadv *ebpf.Program `ebpf:"handle_process_vm_readv"`
+	HandlePtrace         *ebpf.Program `ebpf:"handle_ptrace"`
+	HandleSetgid         *ebpf.Program `ebpf:"handle_setgid"`
+	HandleSetuid         *ebpf.Program `ebpf:"handle_setuid"`
+	HandleUmount         *ebpf.Program `ebpf:"handle_umount"`
 }
 
 func (p *kguardPrograms) Close() error {
 	return _KguardClose(
 		p.HandleAccept,
+		p.HandleBpf,
+		p.HandleCapset,
 		p.HandleConnect,
 		p.HandleExec,
 		p.HandleExit,
+		p.HandleMount,
+		p.HandleOpenat,
+		p.HandleOpenat2,
+		p.HandleProcessVmReadv,
+		p.HandlePtrace,
+		p.HandleSetgid,
+		p.HandleSetuid,
+		p.HandleUmount,
 	)
 }
 

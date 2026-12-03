@@ -1,0 +1,50 @@
+image:
+  repository: ghcr.io/securewithharshitrajput/kguard
+  tag: "0.2.0"
+  pullPolicy: IfNotPresent
+
+# Hardened / immutable Linux distribution preset:
+#   standard | talos | bottlerocket | flatcar
+# Both `hardenedDistro` and `profile` are supported (`profile` takes precedence if set).
+hardenedDistro: standard
+profile: ""
+
+# When true, uses CAP_BPF + CAP_PERFMON + CAP_SYS_PTRACE instead of privileged: true.
+leastPrivilege: false
+
+metrics:
+  enabled: true
+  port: 9090
+  serviceMonitor:
+    enabled: false
+
+otlp:
+  endpoint: ""
+
+k8sWatch:
+  enabled: true
+
+auditChain: true
+alertsOnly: true
+noHash: false
+openAll: false
+pinMaps: "/sys/fs/bpf/kguard"
+
+fleet:
+  enabled: true
+  peers: ""
+
+observeCronJob:
+  enabled: false
+  schedule: "0 2 * * *"
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+
+tolerations:
+  - operator: Exists

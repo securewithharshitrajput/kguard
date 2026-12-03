@@ -1,0 +1,27 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ .Release.Name }}-kguard
+rules:
+  - apiGroups: ["security.kguard.io"]
+    resources: ["kguardrules", "kguardpolicies", "kguardagents"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["security.kguard.io"]
+    resources: ["kguardagents/status"]
+    verbs: ["update", "patch"]
+  - apiGroups: [""]
+    resources: ["pods", "nodes", "namespaces", "configmaps"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Release.Name }}-kguard
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ .Release.Name }}-kguard
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Release.Name }}-kguard
+    namespace: {{ .Release.Namespace }}

@@ -1,0 +1,12 @@
+apiVersion: v2
+name: kguard
+description: Lightweight, readable eBPF Kubernetes runtime security agent, provenance tracker, and compliance monitor
+type: application
+version: 0.2.0
+appVersion: "0.2.0"
+keywords:
+  - ebpf
+  - security
+  - kubernetes
+  - runtime-security
+  - mitre-attack

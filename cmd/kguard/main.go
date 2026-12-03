@@ -1,31 +1,41 @@
-// Command kguard is an eBPF-based Linux endpoint monitor. It watches process
-// launches, exits and TCP connections at the kernel level, enriches them with
-// process lineage and identity, evaluates YAML detection rules, and emits
-// events and alerts to the console, a JSONL log, and/or a webhook.
-//
-// Usage:
-//
-//	sudo kguard run   [flags]    # start monitoring
-//	kguard rules test [flags]    # load rules and print a summary (no root needed)
-//	kguard version
+// Command kguard is a lightweight, readable eBPF Linux endpoint & Kubernetes
+// security monitor. It captures process, file, mount, ptrace, privilege,
+// network, and bpf() telemetry, evaluates v1/v2 YAML + provenance graph rules,
+// exports Prometheus/OTLP telemetry, and offers explainability, auto-profiles,
+// compliance reporting, and decentralized CRDT fleet aggregation.
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
 	"syscall"
+	"time"
 
 	"github.com/harry/kguard/internal/enrich"
 	"github.com/harry/kguard/internal/events"
+	"github.com/harry/kguard/internal/explain"
+	"github.com/harry/kguard/internal/fleet"
+	"github.com/harry/kguard/internal/k8s"
 	"github.com/harry/kguard/internal/loader"
+	"github.com/harry/kguard/internal/metrics"
+	"github.com/harry/kguard/internal/otel"
 	"github.com/harry/kguard/internal/output"
 	"github.com/harry/kguard/internal/proctree"
+	"github.com/harry/kguard/internal/profile"
+	"github.com/harry/kguard/internal/provenance"
 	"github.com/harry/kguard/internal/rules"
+	"github.com/harry/kguard/internal/selfprotect"
 )
 
-// version is overridden at build time with -ldflags "-X main.version=...".
 var version = "dev"
 
 func main() {
@@ -38,6 +48,16 @@ func main() {
 		runCmd(os.Args[2:])
 	case "rules":
 		rulesCmd(os.Args[2:])
+	case "trace":
+		traceCmd(os.Args[2:])
+	case "triage":
+		triageCmd(os.Args[2:])
+	case "profile":
+		profileCmd(os.Args[2:])
+	case "compliance":
+		complianceCmd(os.Args[2:])
+	case "audit":
+		auditCmd(os.Args[2:])
 	case "version", "-v", "--version":
 		fmt.Printf("kguard %s\n", version)
 	case "help", "-h", "--help":
@@ -50,37 +70,62 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprint(os.Stderr, `kguard - eBPF Linux endpoint monitor
+	fmt.Fprint(os.Stderr, `kguard - eBPF Linux & Kubernetes security monitor
 
 Commands:
-  run           Start monitoring (requires root / CAP_BPF)
-  rules test    Validate and summarize detection rules
-  version       Print version
+  run                Start kernel eBPF monitoring (requires root / CAP_BPF)
+  rules validate     Validate rule DSL v1/v2 scoping, CIDRs, durations, logic
+  rules test         Validate rules and optionally replay events.jsonl fixtures
+  rules generate     Translate natural-language idea into a validated YAML rule
+  trace              Query causal blast radius for a PID from a JSONL log
+  triage             Summarize alerts using local Ollama or deterministic triage
+  profile generate   Generate Seccomp, NetworkPolicy, and deviation rules
+  profile diff       Compare new telemetry against a baseline log
+  compliance report  Generate CIS/NSA-CISA/PCI-DSS/SOC2 compliance report
+  audit verify       Verify cryptographic hash-chain integrity of JSONL logs
+  version            Print version
 
-Run "kguard run -h" for run flags.
+Run "kguard <command> -h" for command flags.
 `)
 }
 
 func runCmd(args []string) {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
-	rulesPath := fs.String("rules", "rules/default.yaml", "path to a rules YAML file")
-	logPath := fs.String("log", "", "write JSONL events/alerts to this file (default: none)")
+	rulesPaths := fs.String("rules", "rules/default.yaml", "comma-separated paths to rules YAML files")
+	logPath := fs.String("log", "", "write JSONL events/alerts to this file")
+	auditChain := fs.Bool("audit-chain", false, "wrap JSONL records in SHA-256 hash chain")
 	webhook := fs.String("webhook", "", "POST alerts to this URL (Slack-compatible)")
-	alertsOnly := fs.Bool("alerts-only", false, "only print alerts to the console, not every event")
+	alertsOnly := fs.Bool("alerts-only", false, "only print alerts to console, not every event")
 	noHash := fs.Bool("no-hash", false, "do not SHA-256 executables (lower overhead)")
-	fs.Parse(args)
+	metricsAddr := fs.String("metrics-addr", ":9090", "listen address for Prometheus /metrics and UI (empty disables)")
+	otlpEndpoint := fs.String("otlp-endpoint", "", "OTLP/HTTP endpoint (e.g. http://localhost:4318)")
+	openAll := fs.Bool("open-all", false, "stream all openat events when not under backpressure")
+	pinMaps := fs.String("pin-maps", "", "optional bpffs directory to pin kguard maps (e.g. /sys/fs/bpf/kguard)")
+	observe := fs.Bool("observe", false, "record workload baselines and write Seccomp/NetworkPolicy/rules on exit")
+	observeOut := fs.String("observe-out", "./profiles", "directory for generated observe-mode profiles")
+	fleetNode := fs.String("fleet-node", "", "local node name for CRDT fleet gossip (defaults to hostname)")
+	fleetPeers := fs.String("fleet-peers", "", "comma-separated peer URLs (e.g. http://10.0.0.2:9090)")
+	k8sWatch := fs.Bool("k8s-watch", false, "watch KguardRule CRDs in-cluster and hot-reload rules")
+	proctreeMax := fs.Int("proctree-max", proctree.DefaultMaxEntries, "max processes tracked in LRU process tree")
+	_ = fs.Parse(args)
 
-	ruleSet, err := rules.Load(*rulesPath)
+	paths := splitCSV(*rulesPaths)
+	ruleSet, err := rules.Load(paths...)
 	if err != nil {
 		fatal("loading rules: %v", err)
 	}
-	fmt.Printf("kguard %s - loaded %d rules from %s\n", version, ruleSet.Len(), *rulesPath)
+	fmt.Printf("kguard %s - loaded %d rules from %s\n", version, ruleSet.Len(), *rulesPaths)
 
-	// Output sink.
+	var (
+		ruleMu sync.RWMutex
+		engine = rules.NewEngine(ruleSet)
+	)
+
 	sink := output.NewSink()
 	sink.Console = true
 	sink.AlertsOnly = *alertsOnly
 	sink.WebhookURL = *webhook
+	sink.AuditChain = *auditChain
 	if *logPath != "" {
 		f, err := os.OpenFile(*logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0640)
 		if err != nil {
@@ -90,19 +135,84 @@ func runCmd(args []string) {
 		sink.JSONLog = f
 	}
 
-	// Load + attach eBPF. This is the step that requires root.
-	ld, err := loader.New()
+	ld, err := loader.New(loader.Options{
+		FilterOpenAll: *openAll,
+		FilePrefixes:  ruleSet.FilePrefixes(),
+		PinPath:       *pinMaps,
+	})
 	if err != nil {
 		fatal("initializing eBPF (are you root?): %v", err)
 	}
 	defer ld.Close()
-	fmt.Println("kguard is running. Press Ctrl-C to stop.")
 
-	tree := proctree.New()
+	nodeName := *fleetNode
+	if nodeName == "" {
+		if h, err := os.Hostname(); err == nil {
+			nodeName = h
+		} else {
+			nodeName = "kguard-node"
+		}
+	}
+
+	tree := proctree.NewWithLimit(*proctreeMax)
 	en := enrich.New(tree)
 	en.HashExecutables = !*noHash
+	prov := provenance.New()
+	spGuard := selfprotect.New(ld.ProgramIDs(), ld.MapIDs(), *pinMaps)
+	met := metrics.New()
+	fleetState := fleet.NewState(nodeName, version)
+	var otlpExp *otel.Exporter
+	if *otlpEndpoint != "" {
+		otlpExp = otel.NewExporter(*otlpEndpoint, "kguard", nodeName)
+	}
+	var observer *profile.Observer
+	if *observe {
+		observer = profile.NewObserver()
+	}
 
-	// Stop cleanly on SIGINT/SIGTERM by closing the reader, which unblocks Read.
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+
+	if *metricsAddr != "" {
+		met.RegisterHandler("/api/v1/blast-radius", func(w http.ResponseWriter, r *http.Request) {
+			pidStr := r.URL.Query().Get("pid")
+			pid64, err := strconv.ParseUint(pidStr, 10, 32)
+			if err != nil {
+				http.Error(w, "invalid pid", http.StatusBadRequest)
+				return
+			}
+			rep := prov.BlastRadius(uint32(pid64), 6)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(rep)
+		})
+		met.RegisterHandler("/api/v1/fleet", fleetState.HandleSummary)
+		met.RegisterHandler("/api/v1/fleet/gossip", fleetState.HandleGossip)
+		srv := met.ListenAndServe(*metricsAddr)
+		defer func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(ctx)
+		}()
+		fmt.Printf("metrics & console listening on %s\n", *metricsAddr)
+	}
+
+	if peers := splitCSV(*fleetPeers); len(peers) > 0 {
+		fleetState.StartGossipLoop(peers, 10*time.Second, stopCh)
+	}
+
+	if *k8sWatch {
+		if kc, err := k8s.NewInClusterClient(); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: k8s-watch disabled: %v\n", err)
+		} else {
+			go watchK8sRules(kc, paths, stopCh, &ruleMu, &ruleSet, &engine, ld)
+		}
+	}
+
+	// Background loss-accounting, backpressure, and self-protection integrity monitor.
+	go monitorHealth(ld, spGuard, met, fleetState, sink, otlpExp, stopCh)
+
+	fmt.Println("kguard is running. Press Ctrl-C to stop.")
+
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
@@ -115,7 +225,7 @@ func runCmd(args []string) {
 		raw, err := ld.Read()
 		if err != nil {
 			if loader.Closed(err) {
-				return
+				break
 			}
 			fmt.Fprintf(os.Stderr, "read error: %v\n", err)
 			continue
@@ -127,15 +237,68 @@ func runCmd(args []string) {
 			continue
 		}
 
-		// Maintain the process tree before enrichment so lineage is current.
+		met.RecordEvent(e.Kind.String())
+		fleetState.RecordEvent()
+
 		if e.Kind == events.KindExec {
 			tree.Add(e.Pid, e.Ppid, e.Comm)
 		}
-
 		en.Apply(e)
+		prov.Record(e)
+		if observer != nil {
+			observer.Record(e)
+		}
 
-		if hits := ruleSet.Match(e); len(hits) > 0 {
-			sink.Alert(e, hits)
+		nNodes, nEdges := prov.Stats()
+		met.SetProctreeStats(tree.Len(), tree.Evictions())
+		met.SetProvenanceStats(nNodes, nEdges)
+
+		ruleMu.RLock()
+		curSet := ruleSet
+		curEngine := engine
+		ruleMu.RUnlock()
+
+		hits := curEngine.Evaluate(e)
+		if gpHits := prov.MatchPatterns(e, curSet); len(gpHits) > 0 {
+			hits = append(hits, gpHits...)
+		}
+		if reason, tampered := spGuard.Inspect(e); tampered {
+			r := selfprotect.TamperRule
+			r.Description = reason
+			hits = append(hits, r)
+		}
+		met.IncRulesEvaluated(uint64(curSet.Len()))
+
+		if len(hits) > 0 {
+			explanations := make([]string, len(hits))
+			for i, r := range hits {
+				ex := explain.ExplainAlert(r, e, prov)
+				explanations[i] = ex
+				met.RecordAlert(metrics.AlertRecord{
+					Time:        time.Now().UTC().Format(time.RFC3339),
+					Rule:        r.ID,
+					Severity:    string(r.Severity),
+					Mitre:       r.Mitre,
+					Compliance:  r.Compliance,
+					Description: r.Description,
+					Explanation: ex,
+					Pid:         e.Pid,
+					Comm:        e.Comm,
+					Username:    e.Username,
+					Filename:    e.Filename,
+					ContainerID: e.ContainerID,
+					Namespace:   e.Namespace,
+				})
+				fleetState.RecordAlert(r.ID)
+				if otlpExp != nil {
+					go func(rule rules.Rule, ev *events.Event, expStr string) {
+						ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+						defer cancel()
+						_ = otlpExp.ExportAlert(ctx, rule, ev, expStr)
+					}(r, e, ex)
+				}
+			}
+			sink.Alert(e, hits, explanations...)
 		} else {
 			sink.Event(e)
 		}
@@ -144,22 +307,145 @@ func runCmd(args []string) {
 			tree.Remove(e.Pid)
 		}
 	}
+
+	if observer != nil {
+		if err := writeObservedProfiles(observer, *observeOut); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: writing observe profiles: %v\n", err)
+		} else {
+			fmt.Printf("wrote observe-mode security profiles to %s\n", *observeOut)
+		}
+	}
 }
 
-func rulesCmd(args []string) {
-	if len(args) < 1 || args[0] != "test" {
-		fmt.Fprintln(os.Stderr, "usage: kguard rules test [-rules path]")
-		os.Exit(2)
-	}
-	fs := flag.NewFlagSet("rules test", flag.ExitOnError)
-	rulesPath := fs.String("rules", "rules/default.yaml", "path to a rules YAML file")
-	fs.Parse(args[1:])
+func monitorHealth(
+	ld *loader.Loader,
+	sp *selfprotect.Guard,
+	met *metrics.Collector,
+	fl *fleet.State,
+	sink *output.Sink,
+	otlpExp *otel.Exporter,
+	stopCh <-chan struct{},
+) {
+	t := time.NewTicker(2 * time.Second)
+	defer t.Stop()
+	bp := loader.NewBackpressureController(0.01)
 
-	rs, err := rules.Load(*rulesPath)
-	if err != nil {
-		fatal("%v", err)
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-t.C:
+			st, err := ld.Stats()
+			if err != nil {
+				continue
+			}
+			prevLevel := bp.Level()
+			delta, emitGap, curLevel := bp.Step(st)
+			if curLevel != prevLevel {
+				_ = ld.SetFilterLevel(curLevel)
+				met.SetFilterLevel(curLevel)
+			}
+			if delta > 0 {
+				met.AddDropped("ringbuf_full", delta)
+				fl.RecordDrops(delta)
+				if emitGap {
+					gapEv := &events.Event{
+						Kind:         events.KindTelemetryGap,
+						TsNs:         uint64(time.Now().UnixNano()),
+						DroppedCount: delta,
+					}
+					gapRule := rules.Rule{
+						ID:          "telemetry-gap",
+						Description: fmt.Sprintf("Ring buffer dropped %d event(s); backpressure filter_level=%d.", delta, curLevel),
+						Severity:    rules.SevHigh,
+						Mitre:       "T1562",
+					}
+					sink.Alert(gapEv, []rules.Rule{gapRule}, gapRule.Description)
+				}
+			}
+			if err := sp.VerifyPinnedIntegrity(); err != nil {
+				gapEv := &events.Event{Kind: events.KindBPF, Op: "PIN_VERIFY"}
+				r := selfprotect.TamperRule
+				r.Description = err.Error()
+				sink.Alert(gapEv, []rules.Rule{r}, err.Error())
+			}
+			if otlpExp != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = otlpExp.ExportMetrics(ctx, st.TotalReceived, st.Dropped)
+				cancel()
+			}
+		}
 	}
-	fmt.Printf("OK: %s parsed cleanly, %d rules loaded.\n", *rulesPath, rs.Len())
+}
+
+func watchK8sRules(
+	kc *k8s.Client,
+	basePaths []string,
+	stopCh <-chan struct{},
+	mu *sync.RWMutex,
+	setPtr **rules.Set,
+	engPtr **rules.Engine,
+	ld *loader.Loader,
+) {
+	t := time.NewTicker(15 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-t.C:
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			crdSet, err := kc.FetchRules(ctx, "")
+			cancel()
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "warning: k8s rule sync failed: %v\n", err)
+				continue
+			}
+			merged, err := k8s.MergeWithBase(basePaths, crdSet)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "warning: k8s rule merge failed: %v\n", err)
+				continue
+			}
+			mu.Lock()
+			*setPtr = merged
+			*engPtr = rules.NewEngine(merged)
+			mu.Unlock()
+			_ = ld.SetFilePrefixes(merged.FilePrefixes())
+		}
+	}
+}
+
+func writeObservedProfiles(obs *profile.Observer, outDir string) error {
+	if err := os.MkdirAll(outDir, 0750); err != nil {
+		return err
+	}
+	for name, b := range obs.Baselines() {
+		safe := strings.ReplaceAll(name, "/", "_")
+		if sec, err := profile.SeccompProfileJSON(b); err == nil {
+			_ = os.WriteFile(filepath.Join(outDir, safe+"-seccomp.json"), sec, 0640)
+		}
+		if np, err := profile.NetworkPolicyYAML(b); err == nil {
+			_ = os.WriteFile(filepath.Join(outDir, safe+"-netpol.yaml"), np, 0640)
+		}
+		if dev, err := profile.DeviationRulesYAML(b); err == nil {
+			_ = os.WriteFile(filepath.Join(outDir, safe+"-rules.yaml"), dev, 0640)
+		}
+	}
+	return nil
+}
+
+func splitCSV(s string) []string {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	parts := strings.Split(s, ",")
+	var out []string
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func fatal(format string, a ...any) {

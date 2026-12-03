@@ -1,0 +1,21 @@
+# Compliance-focused rule pack mapping runtime detections to CIS Kubernetes Benchmark & NSA/CISA controls.
+rules:
+  - id: cis-5-2-1-container-mount
+    description: Container attempted to mount a filesystem (CIS 5.2.1).
+    severity: critical
+    mitre: T1611
+    compliance: [CIS-5.2.1, NSA-CISA-PrivExec]
+    match:
+      event: mount
+      container_only: true
+
+  - id: cis-5-7-3-container-root-shell
+    description: Interactive shell launched as root inside a container (CIS 5.7.3).
+    severity: high
+    mitre: T1059.004
+    compliance: [CIS-5.7.3, NSA-CISA-PrivExec]
+    match:
+      event: exec
+      container_only: true
+      comm: [sh, bash, dash, zsh]
+      max_uid: 0

@@ -1,0 +1,33 @@
+{{- if .Values.observeCronJob.enabled }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ .Release.Name }}-profile-refresh
+  namespace: {{ .Release.Namespace }}
+spec:
+  schedule: {{ .Values.observeCronJob.schedule | quote }}
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: profile-refresh
+              image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+              args:
+                - profile
+                - generate
+                - --log=/var/log/kguard/events.jsonl
+                - --out=/var/lib/kguard/profiles
+              volumeMounts:
+                - name: logs
+                  mountPath: /var/log/kguard
+                  readOnly: true
+                - name: profiles
+                  mountPath: /var/lib/kguard/profiles
+          volumes:
+            - name: logs
+              emptyDir: {}
+            - name: profiles
+              emptyDir: {}
+{{- end }}

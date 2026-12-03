@@ -1,0 +1,16 @@
+expect_fired:
+  - webserver-spawns-shell
+  - exec-from-tmp
+  - tmp-exec-then-external-connect
+  - read-etc-shadow
+  - mount-host-escape
+  - ptrace-credential-theft
+  - bpf-syscall-activity
+  - deploy-container-from-workload
+  - exec-systemd-service-manipulation
+  - ld-preload-hijack
+  - read-k8s-serviceaccount-token
+  - wget-curl-drop-to-tmp
+expect_not_fired:
+  - download-piped-to-shell
+  - outbound-port-scan

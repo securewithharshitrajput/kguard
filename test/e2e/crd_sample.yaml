@@ -1,0 +1,13 @@
+apiVersion: security.kguard.io/v1alpha1
+kind: KguardRule
+metadata:
+  name: sample
+spec:
+  rules:
+    - id: sample-crd-shell-exec
+      description: Sample KguardRule CRD detecting interactive shell launch
+      severity: high
+      mitre: T1059.004
+      match:
+        event: exec
+        comm: [sh, bash]

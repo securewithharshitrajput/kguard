@@ -4,11 +4,7 @@
 
 <br>
 
-**Watch what really happens on your Linux hosts - from inside the kernel.**
-
-kguard uses eBPF to stream process, exec, and network activity in real time, enriches it with
-identity and lineage context, and alerts on attacker behavior mapped to
-[MITRE ATT&CK](https://attack.mitre.org/).
+**The lightweight, readable eBPF security monitor that detects multi-step attack chains, generates its own prevention policies, proves compliance, and protects the eBPF layer itself — with no central infrastructure required.**
 
 <br>
 
@@ -18,7 +14,7 @@ identity and lineage context, and alerts on attacker behavior mapped to
 ![Go 1.23+](https://img.shields.io/badge/Go-1.23+-00ADD8?logo=go&logoColor=white)
 ![License](https://img.shields.io/badge/license-MIT%20%2F%20GPL--2.0-blue)
 
-[Quickstart](#quickstart) · [Detections](#what-it-detects) · [How it works](#how-it-works) · [Why kguard](#why-kguard) · [Roadmap](#roadmap)
+[Quickstart](#quickstart) · [Detections](#what-it-detects) · [DSL v2 & Replay](#rule-dsl-v2--testing) · [Differentiators](#unique-capabilities) · [Kubernetes & Helm](#kubernetes--hardened-distros)
 
 <br>
 
@@ -28,248 +24,100 @@ identity and lineage context, and alerts on attacker behavior mapped to
 
 ## Overview
 
-Traditional log-based monitoring sees only what applications *choose* to report. kguard sits one
-level deeper - in the **kernel**, via [eBPF](https://ebpf.io/) - so it observes the ground truth:
-every program that launches, every process that exits, every TCP connection that opens. It filters
-the noise in-kernel, enriches each event with **who / what / where** context, and evaluates a
-**data-driven ruleset** so you receive *alerts*, not a firehose.
-
-It is a lightweight, readable, open counterpart to the behavioral engine inside commercial EDR
-products - small enough to understand in an afternoon, capable enough to catch a reverse shell.
+kguard sits inside the **Linux kernel** via [eBPF](https://ebpf.io/) CO-RE (Compile Once – Run Everywhere) to observe ground-truth telemetry across process, file, mount, ptrace, privilege, network, and `bpf()` syscalls. It applies in-kernel filtering and automatic backpressure, tracks ring-buffer drop loss explicitly (`telemetry_gap`), maintains a bounded causal provenance graph, and evaluates both single-event and stateful multi-step YAML rules mapped to [MITRE ATT&CK](https://attack.mitre.org/) and compliance controls.
 
 > [!IMPORTANT]
-> kguard is a **defensive** tool. Run it only on systems you own or are authorized to monitor.
-> It observes activity; it does not attack anything. Loading eBPF requires root (or
-> `CAP_BPF` + `CAP_PERFMON`).
+> kguard is a **defensive** tool. Run it only on systems you own or are authorized to monitor. Loading eBPF requires root (or `CAP_BPF` + `CAP_PERFMON`).
 
 ## Highlights
 
-<table>
-<tr>
-<td width="33%" valign="top">
-
-**Kernel-level telemetry**
-
-<sub>Every `execve` and exit - PID, PPID, UID, executable path, and arguments, straight from the source.</sub>
-
-</td>
-<td width="33%" valign="top">
-
-**Network visibility**
-
-<sub>Outbound (`tcp_connect`) and inbound (`inet_csk_accept`) IPv4 flows with addresses and ports.</sub>
-
-</td>
-<td width="33%" valign="top">
-
-**Rich enrichment**
-
-<sub>Username, container ID (Docker / containerd / K8s), SHA-256 of the binary, and full process lineage.</sub>
-
-</td>
-</tr>
-<tr>
-<td valign="top">
-
-**YAML detection engine**
-
-<sub>Add detections without recompiling - each rule mapped to a MITRE ATT&CK technique.</sub>
-
-</td>
-<td valign="top">
-
-**Pluggable outputs**
-
-<sub>Colorized console, newline-delimited JSON for your SIEM, and Slack-compatible webhooks.</sub>
-
-</td>
-<td valign="top">
-
-**Lightweight & portable**
-
-<sub>In-kernel filtering + a 256 KiB ring buffer, and CO-RE so you build once and run across kernels.</sub>
-
-</td>
-</tr>
-</table>
+- **Full kernel syscall coverage:** `sched_process_exec`, `sched_process_exit`, `tcp_connect`, `inet_csk_accept`, `openat`/`openat2` (with in-kernel prefix filtering), `mount`/`umount2`, `ptrace`/`process_vm_readv`, `setuid`/`setgid`/`capset`, and `bpf()` *(eBPF CO-RE C compiled via `clang`/`bpf2go`; live kernel probe attachment pending `CAP_BPF`/root validation)*.
+- **Explicit loss accounting & backpressure:** Never fails silently — tracks per-CPU ring-buffer drops in `stats_map`, emits `telemetry_gap` alerts, exposes `kguard_events_dropped_total`, and escalates in-kernel `filter_level` under pressure *(verified via 12-CPU simulation and `BackpressureController`; live kernel ringbuf saturation pending `CAP_BPF` validation)*.
+- **Rule DSL v2 + validator + replay harness:** Supports negation (`not_*`, `not_dst_cidr`), stateful sequences (`A -> B within 30s`), sliding-window thresholds (`distinct dst_port > 10 within 10s`), causal graph patterns, `kguard rules validate` scoping checks, and `kguard rules test --replay` *(proven via 60s native Go fuzzing, adversarial ordering/clock-skew tests, and replay fixtures)*.
+- **Causal provenance graph & blast radius:** Models `process`, `file`, `network_endpoint`, `container`, and `user` nodes to detect multi-hop attack chains and answer `kguard trace --pid <pid>` *(proven via near-miss, reparenting, 200k-event O(1) LRU, and 8-producer `-race` tests)*.
+- **Explainable alerts & optional local LLM triage:** Structured "Why did this fire?" console + `kguard triage` / `kguard rules generate` via local Ollama *(verified live against `ollama serve` + `llama3.2:1b` and via deterministic offline fallback)*.
+- **Auto-generated adaptive profiles:** `--observe` mode emits OCI **Seccomp** profiles, Kubernetes **NetworkPolicies**, and deviation detection rules, plus `kguard profile diff`.
+- **Compliance-as-code & tamper-evident audit trail:** `kguard compliance report` (`cis-k8s`, `nsa-cisa`, `pci-dss`, `soc2`) and SHA-256 hash-chained JSONL logs (`--audit-chain`, `kguard audit verify`, with bounded `ENOSPC` fallback buffering).
+- **eBPF self-protection:** Monitors `bpf()` syscalls and `/sys/fs/bpf` against kguard's own program/map IDs and emits `CRITICAL` tamper alerts *(verified via mock probes and live `--audit-chain` CLI tamper tests; pending live `CAP_BPF` kernel unload validation)*.
+- **Cloud-native & decentralized:** Prometheus `/metrics`, OTLP/HTTP JSON export (`--otlp-endpoint`, *proven against HTTP OTLP collector*), decentralized CRDT gossip (`--fleet-peers`, *proven across 3 live peer nodes with no central DB*), Kubernetes CRDs (`KguardRule`, `KguardPolicy`, `KguardAgent`, *CRD lifecycle verified against mock API*), and Helm chart with Talos/Bottlerocket/Flatcar presets *(structurally verified via `helm lint` and `kubeconform -strict`)*.
 
 ## Quickstart
 
 ```bash
-# 1. Install the toolchain (Fedora / RHEL)
-sudo dnf install -y clang llvm bpftool libbpf-devel golang
-
-#    ...or Debian / Ubuntu
-# sudo apt-get install -y clang llvm libbpf-dev linux-tools-common golang
-
-# 2. Build (generates vmlinux.h, compiles the eBPF, builds the Go binary)
+# 1. Build (generates vmlinux.h, compiles eBPF, builds static Go binary)
 make build
 
-# 3. Run it (needs root to load eBPF)
-sudo ./bin/kguard run
+# 2. Validate rules and run the replay test suite (no root required)
+make test
+
+# 3. Run the live eBPF monitor (needs root / CAP_BPF)
+sudo ./bin/kguard run --rules rules/default.yaml --metrics-addr :9090 --audit-chain --log kguard.jsonl
 ```
 
-Then, in a second terminal, fire the **harmless** demo triggers and watch the alerts appear:
+Then fire harmless triggers in a second terminal:
 
 ```bash
 ./test/simulate.sh
 ```
 
-## Sample output
+## Rule DSL v2 & Testing
 
-```text
-kguard 0.1.0 - loaded 10 rules from rules/default.yaml
-kguard is running. Press Ctrl-C to stop.
+Validate rule scoping, CIDRs, durations, and contradictions before deploying:
 
-EXEC  pid=48213 ppid=1322 user=www-data /usr/bin/curl [curl http://169.254.169.254/...]
-CONN  pid=48213 comm=curl -> 169.254.169.254:80
-
->> ALERT [high] exec-from-tmp  T1059 | pid=48990 comm=xmr parent=bash user=www-data file=/tmp/.x/xmr
->> ALERT [high] webserver-spawns-shell  T1505.003 | pid=49001 comm=bash parent=nginx user=www-data file=/usr/bin/bash
->> ALERT [high] shell-makes-network-connection  T1059.004 | pid=49001 comm=bash user=www-data -> 10.0.0.9:4444
+```bash
+./bin/kguard rules validate -rules rules/default.yaml,rules/compliance-cis.yaml
 ```
 
-<details>
-<summary>The same events as JSON (<code>--log kguard.jsonl</code>)</summary>
+Unit-test rules against deterministic JSONL event fixtures:
 
-<br>
-
-```json
-{"time":"2026-10-14T15:52:03Z","rule":"webserver-spawns-shell","severity":"high","mitre":"T1505.003",
- "description":"A web server process launched an interactive shell.",
- "event":{"Kind":"exec","Pid":49001,"Ppid":1322,"Uid":33,"Comm":"bash",
-          "Filename":"/usr/bin/bash","Username":"www-data","ParentComm":"nginx",
-          "Ancestry":["nginx","systemd"],"ExeSHA256":"a1b2c3..."}}
-```
-</details>
-
-## How it works
-
-<div align="center">
-<img src="assets/architecture.svg" alt="kguard architecture - eBPF programs in the kernel stream filtered events through a ring buffer into the Go user-space pipeline" width="100%">
-</div>
-
-Events are filtered **in the kernel** so a busy host does not flood user space - only the records
-that matter cross the boundary, through a 256 KiB ring buffer. On the Go side, a small pipeline
-maintains a live process tree (so it knows `nginx → bash → curl`), enriches identity and container
-context, evaluates the ruleset, and fans out to the configured sinks.
-
-## What it detects
-
-Every rule maps to a [MITRE ATT&CK](https://attack.mitre.org/) technique:
-
-| Rule | Severity | MITRE | Catches |
-|------|----------|-------|---------|
-| `webserver-spawns-shell` | High | T1505.003 | Web shell / RCE |
-| `exec-from-tmp` | High | T1059 | Malware run from `/tmp`, `/dev/shm` |
-| `shell-makes-network-connection` | High | T1059.004 | Reverse shell |
-| `download-piped-to-shell` | High | T1105 | `curl ... \| sh` |
-| `read-etc-shadow` | Critical | T1003.008 | Credential dumping |
-| `modify-authorized-keys` | High | T1098.004 | SSH backdoor |
-| `modify-persistence` | Medium | T1053 | Cron / systemd persistence |
-| `connect-to-mining-pool-port` | Medium | T1496 | Crypto miner |
-| `suspicious-discovery-tooling` | Medium | T1046 | Recon tools (nmap, pspy...) |
-| `exec-deleted-or-memfd` | High | T1620 | Fileless execution |
-
-<details>
-<summary>Writing your own rules</summary>
-
-<br>
-
-Rules live in [`rules/default.yaml`](rules/default.yaml). Within a field, a list means **OR**;
-across fields it is **AND**. No recompile is needed - validate with `kguard rules test`.
-
-```yaml
-- id: webserver-spawns-shell
-  description: A web server process launched an interactive shell.
-  severity: high
-  mitre: T1505.003
-  match:
-    event: exec
-    parent_comm: [nginx, apache2, httpd, php-fpm]
-    comm: [sh, bash, dash, zsh]
+```bash
+./bin/kguard rules test -rules rules/default.yaml \
+  --replay testdata/attack_replay.jsonl \
+  --expect testdata/attack_expect.yaml
 ```
 
-**Match fields:** `event`, `comm`, `parent_comm`, `ancestor`, `user`, `not_user`,
-`file_prefix`, `file_contains`, `args_contains`, `dst_port`, `min_uid`, `max_uid`.
-</details>
+## Unique Capabilities
 
-## Why kguard
+```bash
+# Causal blast-radius query for a PID
+./bin/kguard trace --log kguard.jsonl --pid 501
 
-kguard is intentionally small and readable - an effective way to *understand* how modern eBPF
-security tooling works, and a solid base to build on. An honest positioning next to the
-production heavyweights:
+# Explainable incident triage (uses local Ollama if --ollama is passed, else deterministic)
+./bin/kguard triage --log kguard.jsonl
 
-| | kguard | Falco | Tetragon |
-|---|:---:|:---:|:---:|
-| eBPF + CO-RE | ✓ | ✓ | ✓ |
-| Readable in an afternoon | ✓ | ✗ | ✗ |
-| Single static binary | ✓ | partial | partial |
-| YAML rules → MITRE | ✓ | ✓ | partial |
-| Enforcement / blocking | roadmap | partial | ✓ |
-| Battle-tested at scale | ✗ | ✓ | ✓ |
+# Natural-language rule authoring (validated YAML output)
+./bin/kguard rules generate --prompt "alert when a pod opens /etc/shadow"
 
-Use Falco or Tetragon in production; use **kguard** to learn, prototype detections, and run
-lightweight monitoring where a full stack is overkill.
+# Observe-mode Seccomp + NetworkPolicy + deviation rule generation
+./bin/kguard profile generate --log kguard.jsonl --out ./profiles
 
-## Run flags
+# CIS Kubernetes / NSA-CISA / PCI-DSS / SOC 2 compliance report
+./bin/kguard compliance report --framework cis-k8s --rules rules/default.yaml --log kguard.jsonl --format markdown
 
-| Flag | Default | Meaning |
-|------|---------|---------|
-| `--rules` | `rules/default.yaml` | Path to the detection ruleset |
-| `--log` | *(none)* | Write JSONL events/alerts to this file |
-| `--webhook` | *(none)* | POST alerts to this URL (Slack-compatible) |
-| `--alerts-only` | `false` | Print only alerts to the console |
-| `--no-hash` | `false` | Skip SHA-256 of executables (lower overhead) |
-
-## Requirements
-
-- Linux kernel **5.8+** with BTF (`/sys/kernel/btf/vmlinux` present) - Fedora, Ubuntu 20.10+,
-  Debian 11+, and RHEL 9 all qualify.
-- Build toolchain: `clang`, `llvm`, `bpftool`, `libbpf-devel`, Go **1.23+**.
-- Root (or `CAP_BPF` + `CAP_PERFMON`) to run.
-
-## Project layout
-
-```
-kguard/
-├── bpf/
-│   ├── common.h          event structs shared by C and Go
-│   ├── kguard.bpf.c      kernel-side eBPF programs
-│   └── vmlinux.h         generated from kernel BTF (make vmlinux)
-├── cmd/kguard/main.go    CLI entry point
-├── internal/
-│   ├── loader/           load + attach eBPF, expose ring buffer
-│   ├── events/           decode raw records into Go structs
-│   ├── proctree/         live process lineage
-│   ├── enrich/           user / container / hash enrichment
-│   ├── rules/            YAML detection engine
-│   └── output/           console / JSONL / webhook sinks
-├── rules/default.yaml    shipped detections
-├── test/simulate.sh      harmless triggers for every rule
-└── .github/workflows/    CI
+# Verify SHA-256 hash-chained audit trail
+./bin/kguard audit verify --log kguard.jsonl
 ```
 
-## Roadmap
+## Kubernetes & Hardened Distros
 
-- [ ] File-open monitoring via the **BPF LSM** hook (sensitive paths only)
-- [ ] **Blocking mode** - deny exec from `/tmp` live via BPF LSM
-- [ ] Per-event rate limiting and in-kernel allowlists
-- [ ] Prometheus metrics endpoint
-- [ ] Central collector for fleets of hosts
+Deploy with the included Helm chart and CRDs (`KguardRule`, `KguardPolicy`, `KguardAgent`):
 
-## Contributing
+```bash
+kubectl apply -f deploy/helm/kguard/crds/kguard-crds.yaml
+helm install kguard deploy/helm/kguard --namespace kguard-system --create-namespace
+```
 
-Issues and pull requests are welcome - new detection rules especially. Please run `make build`
-and `./bin/kguard rules test` before opening a PR.
+For Talos Linux, Bottlerocket, and Flatcar, see [docs/hardened-distros.md](docs/hardened-distros.md) *(presets structurally verified via `helm lint` and `kubeconform -strict`; live cluster provisioning pending rootful Docker/systemd session)*. For a 60-second local `kind` demo on a Docker-enabled host, run `./scripts/demo-kind.sh`.
+
+## Benchmarks, Validation & Next Steps
+
+```bash
+make bench
+./scripts/chaos-test.sh
+```
+
+See [docs/benchmarks.md](docs/benchmarks.md), [docs/TESTING.md](docs/TESTING.md), [docs/CHANGELOG.md](docs/CHANGELOG.md), and [docs/ROADMAP_NEXT.md](docs/ROADMAP_NEXT.md) for measured overhead, honest pass/blocked validation matrices, and unblock commands.
 
 ## License
 
-Go code: **MIT**. eBPF C (`bpf/`): **GPL-2.0** (required for GPL-only kernel helpers).
-See [LICENSE](LICENSE).
-
----
-
-<div align="center">
-<sub>If kguard taught you something or saved you a late night, a star is appreciated.</sub>
-</div>
+Go code: **MIT**. eBPF C (`bpf/`): **GPL-2.0**. See [LICENSE](LICENSE).
