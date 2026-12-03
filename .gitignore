@@ -15,3 +15,7 @@ bpf/vmlinux.h
 .vscode/
 *.swp
 .DS_Store
+
+# keep replay test fixtures (override *.jsonl)
+!internal/rules/testdata/benign_replay.jsonl
+!test/testdata/attack_replay.jsonl

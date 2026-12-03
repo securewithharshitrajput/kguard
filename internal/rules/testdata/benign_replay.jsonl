@@ -1,0 +1,6 @@
+{"Kind":"exec","Pid":100,"Ppid":1,"Uid":1000,"Username":"harry","Comm":"ls","Filename":"/usr/bin/ls","TsNs":1000000000}
+{"Kind":"file","Pid":100,"Ppid":1,"Uid":1000,"Username":"harry","Comm":"ls","Filename":"/etc/hosts","TsNs":2000000000}
+{"Kind":"connect","Pid":101,"Ppid":1,"Uid":1000,"Username":"harry","Comm":"curl","DstIP":"93.184.216.34","Dport":443,"TsNs":3000000000}
+{"Kind":"exec","Pid":102,"Ppid":1,"Uid":1000,"Username":"harry","Comm":"docker","Filename":"/usr/bin/docker","Args":["docker","ps"],"TsNs":4000000000}
+{"Kind":"file","Pid":103,"Ppid":1,"Uid":0,"Username":"root","Comm":"kubelet","Filename":"/var/run/secrets/kubernetes.io/serviceaccount/token","ContainerID":"ctr000000001","TsNs":5000000000}
+{"Kind":"file","Pid":104,"Ppid":1,"Uid":1000,"Username":"harry","Comm":"curl","Filename":"/home/harry/out.txt","TsNs":6000000000}
