@@ -8,11 +8,13 @@ import (
 	_ "embed"
 	"fmt"
 	"io"
+	"structs"
 
 	"github.com/cilium/ebpf"
 )
 
 type kguardEvent struct {
+	_         structs.HostLayout
 	Kind      uint8
 	SubKind   uint8
 	Pad       [2]uint8
@@ -37,6 +39,7 @@ type kguardEvent struct {
 }
 
 type kguardKguardConfig struct {
+	_             structs.HostLayout
 	SelfPid       uint32
 	FilterLevel   uint32
 	FilterOpenAll uint32
@@ -44,15 +47,42 @@ type kguardKguardConfig struct {
 }
 
 type kguardKguardStats struct {
+	_        structs.HostLayout
 	Received [12]uint64
 	Dropped  uint64
 	Filtered uint64
 }
 
 type kguardPathPrefix struct {
+	_      structs.HostLayout
 	Len    uint32
 	Prefix [60]int8
 }
+
+// Names of all BPF objects in the ELF.
+//
+// Used for safe lookups in a Collection or CollectionSpec.
+const (
+	kguardMapConfigMap             = "config_map"
+	kguardMapEvents                = "events"
+	kguardMapFilePrefixMap         = "file_prefix_map"
+	kguardMapScratch               = "scratch"
+	kguardMapStatsMap              = "stats_map"
+	kguardProgHandleAccept         = "handle_accept"
+	kguardProgHandleBpf            = "handle_bpf"
+	kguardProgHandleCapset         = "handle_capset"
+	kguardProgHandleConnect        = "handle_connect"
+	kguardProgHandleExec           = "handle_exec"
+	kguardProgHandleExit           = "handle_exit"
+	kguardProgHandleMount          = "handle_mount"
+	kguardProgHandleOpenat         = "handle_openat"
+	kguardProgHandleOpenat2        = "handle_openat2"
+	kguardProgHandleProcessVmReadv = "handle_process_vm_readv"
+	kguardProgHandlePtrace         = "handle_ptrace"
+	kguardProgHandleSetgid         = "handle_setgid"
+	kguardProgHandleSetuid         = "handle_setuid"
+	kguardProgHandleUmount         = "handle_umount"
+)
 
 // loadKguard returns the embedded CollectionSpec for kguard.
 func loadKguard() (*ebpf.CollectionSpec, error) {
@@ -74,7 +104,7 @@ func loadKguard() (*ebpf.CollectionSpec, error) {
 //	*kguardMaps
 //
 // See ebpf.CollectionSpec.LoadAndAssign documentation for details.
-func loadKguardObjects(obj interface{}, opts *ebpf.CollectionOptions) error {
+func loadKguardObjects(obj any, opts *ebpf.CollectionOptions) error {
 	spec, err := loadKguard()
 	if err != nil {
 		return err
@@ -89,9 +119,10 @@ func loadKguardObjects(obj interface{}, opts *ebpf.CollectionOptions) error {
 type kguardSpecs struct {
 	kguardProgramSpecs
 	kguardMapSpecs
+	kguardVariableSpecs
 }
 
-// kguardSpecs contains programs before they are loaded into the kernel.
+// kguardProgramSpecs contains programs before they are loaded into the kernel.
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type kguardProgramSpecs struct {
@@ -122,12 +153,19 @@ type kguardMapSpecs struct {
 	StatsMap      *ebpf.MapSpec `ebpf:"stats_map"`
 }
 
+// kguardVariableSpecs contains global variables before they are loaded into the kernel.
+//
+// It can be passed ebpf.CollectionSpec.Assign.
+type kguardVariableSpecs struct {
+}
+
 // kguardObjects contains all objects after they have been loaded into the kernel.
 //
 // It can be passed to loadKguardObjects or ebpf.CollectionSpec.LoadAndAssign.
 type kguardObjects struct {
 	kguardPrograms
 	kguardMaps
+	kguardVariables
 }
 
 func (o *kguardObjects) Close() error {
@@ -156,6 +194,12 @@ func (m *kguardMaps) Close() error {
 		m.Scratch,
 		m.StatsMap,
 	)
+}
+
+// kguardVariables contains all global variables after they have been loaded into the kernel.
+//
+// It can be passed to loadKguardObjects or ebpf.CollectionSpec.LoadAndAssign.
+type kguardVariables struct {
 }
 
 // kguardPrograms contains all programs after they have been loaded into the kernel.

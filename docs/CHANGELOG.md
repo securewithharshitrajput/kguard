@@ -3,6 +3,20 @@
 ## Overview (Phase 1–3)
 kguard evolved from a minimal 4-hook eBPF monitor into a full-featured, readable eBPF endpoint and Kubernetes runtime security agent: expanding kernel telemetry (`openat`/`openat2`, `mount`/`umount2`, `ptrace`/`process_vm_readv`, `setuid`/`setgid`/`capset`, `bpf()`), adding Rule DSL v2 (negations, sequences, sliding-window thresholds, scoping validator, JSONL replay harness), bounding runtime memory (`proctree` LRU, `provenance` O(1) LRU), adding deterministic attack-chain detection and blast-radius tracing, optional local Ollama triage, observe-mode Seccomp/NetworkPolicy/deviation profile generation, compliance reporting (`cis-k8s`, `nsa-cisa`, `pci-dss`, `soc2`) with SHA-256 hash-chained audit logs, `selfprotect` eBPF integrity checks, OTLP/HTTP JSON export, decentralized CRDT fleet gossip, and Helm/CRD Kubernetes packaging.
 
+## Bugs Found and Fixed During Live-Kernel Validation (2026-12-03, kernel 7.3.4)
+
+Running `sudo -E ./test/e2e/real_kernel_attack_matrix.sh` as root loaded the real
+eBPF programs for the first time and surfaced two bugs that only a live kernel /
+verifier could reveal. Both were fixed and the suite re-ran to 10/10 host
+detections. Evidence: `docs/evidence/real-kernel-2026-12-03.md`.
+
+| Category | Bug | Fix |
+|---|---|---|
+| **Live / BTF** | `cilium/ebpf` v0.16.0 rejected this kernel's BTF with `parsing .BTF header: header padding: encountered non-zero byte` (the kernel declares `hdr_len=32` with non-zero bytes in the 24–32 header-extension region). | Bumped `github.com/cilium/ebpf` v0.16.0 → **v0.22.0** (empirically the version that parses this header), bumped the `go` directive to 1.25, and regenerated bpf2go bindings. |
+| **Live / verifier** | `handle_accept` (`fexit/inet_csk_accept`) was declared with 4 input args (`sk, flags, err, kern`); this kernel's `inet_csk_accept` takes **2** (`sk, struct proto_accept_arg *arg`), so the return value sat at the wrong offset → `load program: ... doesn't have 4-th argument: invalid bpf_context access off=32`. | Redeclared the fexit prog to the modern 2-arg signature with an untyped `void *arg` (the return value is the only field used) in `bpf/kguard.bpf.c`. |
+| **Live cluster / CRD** | On a live kind cluster, a `KguardRule` with `severity: not-a-real-severity` (and one with no `id`) was **accepted silently** — the CRD schema used `x-kubernetes-preserve-unknown-fields` with no validation, so the "admission rejects invalid rules" claim was false. | Added an OpenAPI v3 schema to the KguardRule CRD (`deploy/helm/kguard/crds/kguard-crds.yaml`): `severity` constrained to `enum [low,medium,high,critical]` and `id` `required`. The API server now rejects both with readable errors (verified live). |
+| **Live cluster / rootless** | `kind_live.sh` referenced the image as `kguard:local`, but rootless podman loads it into containerd as `localhost/kguard:local` (ImagePullBackOff); and the script forced `XDG_RUNTIME_DIR=/tmp/xdg-$UID` + a hand-rolled dbus, which breaks rootless netns joining the systemd `user.slice`. | Set the Helm image repo per-provider (`localhost/kguard` for podman), and prefer the real `/run/user/$UID` runtime dir. Script also now reports the known rootless in-pod-BPF limitation instead of hanging. |
+
 ## Bugs Found and Fixed During Adversarial Validation
 
 | Category | Bug | Fix |

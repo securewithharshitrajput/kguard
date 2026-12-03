@@ -2,15 +2,35 @@
 
 This document summarizes the 8-category validation suite proving rule-engine safety, loss-accounting accuracy, provenance-graph correctness, self-protection, chaos resilience, and performance transparency.
 
+## Live-Kernel Validation — 2026-12-03 (root, kernel 7.3.4)
+
+`sudo -E ./test/e2e/real_kernel_attack_matrix.sh` crossed the in-process barrier
+and ran against the real kernel:
+
+- **14/14 eBPF programs attached** (`bpftool prog show` under the kguard pid).
+- **10/10 host attack vectors detected** with correct severity + MITRE and full
+  ancestry (`read-etc-shadow` lineage `sudo → bash → runuser → cat`, uid=1000).
+- **Live self-protection:** `selfprotect-bpf-tamper` (critical) fired on
+  `bpftool prog load`.
+- **Live loss-honesty:** 534 real ring-buffer drops → `telemetry-gap` + in-kernel
+  `filter_level=1`.
+- **Audit chain:** SHA-256 `seq`/`prev_hash`/`hash` records.
+
+Two bugs only a live kernel could surface were found and fixed: `cilium/ebpf`
+v0.16→v0.22 (BTF header parse) and `handle_accept`'s `inet_csk_accept` arg count
+(verifier rejection). Full evidence: [evidence/real-kernel-2026-12-03.md](evidence/real-kernel-2026-12-03.md).
+The 5 container-only rules are validated via `test/e2e/kind_live.sh`, not on a
+bare host.
+
 ## Summary Matrix
 
 | Category | Scope | Test Suite / Command | Status (Local Host) | Notes / Environment Constraints |
 |---|---|---|---|---|
 | **1. Rule Engine Edge Cases** | 1a YAML fuzzing (`342,671` execs) + malformed corpus; 1b sequence ordering & `group_by`; 1c threshold clock skew; 1d negative CLI replay mismatch | `go test -v ./internal/rules/...` & `go test -fuzz=FuzzRuleParse -fuzztime=8s ./internal/rules` | **PASS** | Fixed 3 real bugs surfaced by tests: `null` rule decoding, `KnownFields` bypass in `UnmarshalYAML`, and backward clock-skew in `evalSequence`/`evalThreshold`. |
-| **2. Event Completeness & Loss** | 2a multi-CPU saturation (10k/50k/100k); 2b adaptive `filter_level` `0->1->2->1->0` preserving `exec`/`bpf`; 2c `received - dropped == handled` | `go test -v -race ./internal/events/... ./internal/loader/...` | **PASS (Userspace + Sim)** | Live kernel attachment requires `CAP_BPF`/root (unavailable as `uid=1000`); eBPF C compiles cleanly via `make generate` and `BackpressureController` + per-CPU `stats_map` accounting pass across 12 logical CPUs. |
-| **3. Kind Integration & CRD Lifecycle** | 3a `e2e-kind.sh`; 3b 8-vector attack matrix + K8s enrichment; 3c CRD apply/modify/delete/invalid-reject; 3d namespace isolation | `go test -v -race ./test/e2e/...` (`make e2e-kind` for live kind) | **PASS (In-Process & Mock API) / SKIPPED (Live Docker/Kind)** | `docker` and `kind` are not installed/running on this host (`TestKindClusterE2E` skips honestly unless `KGUARD_E2E_KIND=1`). Fixed `watchK8sRules` bug where deleting the last CRD previously skipped rule removal (`MergeWithBase`). |
+| **2. Event Completeness & Loss** | 2a multi-CPU saturation (10k/50k/100k); 2b adaptive `filter_level` `0->1->2->1->0` preserving `exec`/`bpf`; 2c `received - dropped == handled` | `go test -v -race ./internal/events/... ./internal/loader/...` | **PASS (Userspace + Sim + LIVE)** | **2026-12-03 live kernel:** 534 real drops → `telemetry-gap` (high) + `filter_level=1`; `kguard_events_received_total` 143→354. Also `BackpressureController` + per-CPU `stats_map` across 12 CPUs. |
+| **3. Kind Integration & CRD Lifecycle** | 3a `e2e-kind.sh`; 3b 8-vector attack matrix + K8s enrichment; 3c CRD apply/modify/delete/invalid-reject; 3d namespace isolation | `go test -v -race ./test/e2e/...` (`./test/e2e/kind_live.sh` for live kind) | **PASS (LIVE kind, k8s v1.37.0, $0)** | **2026-12-03 live cluster:** cluster + image build/load + `helm install` + read-only RBAC + CRD establish/patch/delete + **admission validation** (hardened schema rejects bad `severity`/missing `id`). Under **rootful** podman the DaemonSet reached **Ready with in-pod eBPF attached** — live `/metrics` (`kguard_events_received_total{type="accept"} 33`) and 5× pod-kill chaos all rolled out (`PASS: ...full, including in-pod eBPF`). Rootless proves everything except in-pod BPF (user-namespace `memlock` denial). Evidence: [evidence/live-k8s-2026-12-03.md](evidence/live-k8s-2026-12-03.md). |
 | **4. Provenance Graph & LRU** | 4a chain vs near-miss patterns; 4b exact & reparented blast radius; 4c 100k-event LRU bounds; 4d `-race` concurrency | `go test -v -race ./internal/provenance/...` | **PASS** | Fixed 3 real bugs: `collectDown` cycle guard + multi-hop ancestor traversal, true `container/list` LRU node eviction, and O(1) `edgeSet`/adjacencies (eliminating `O(N^2)` hub eviction bottleneck and yielding 9x pipeline speedup). |
-| **5. Self-Protection & Audit Chain** | 5a `bpf()` prog unload/detach/get_fd; 5b map update/freeze; 5c `--audit-chain` + single-byte tamper + `kguard audit verify`; 5d `/sys/fs/bpf` & `/proc/*/maps` | `go test -v -race ./internal/selfprotect/...` | **PASS** | All 7 tamper scenarios emit `CRITICAL` alerts with accessing PID; `kguard audit verify` pinpoints line 3 on single-byte tamper. |
+| **5. Self-Protection & Audit Chain** | 5a `bpf()` prog unload/detach/get_fd; 5b map update/freeze; 5c `--audit-chain` + single-byte tamper + `kguard audit verify`; 5d `/sys/fs/bpf` & `/proc/*/maps` | `go test -v -race ./internal/selfprotect/...` | **PASS (unit + LIVE)** | **2026-12-03 live:** `selfprotect-bpf-tamper` (critical) fired on a real `bpftool prog load`. All 7 unit tamper scenarios emit `CRITICAL` with accessing PID; `kguard audit verify` pinpoints line 3 on single-byte tamper. |
 | **6. Chaos & Resilience** | 6a SIGKILL crash & stale pin recovery; 6b `ENOSPC` audit write error graceful buffering; 6c 64 MiB soft memory cap + 100k events; 6d pod-kill loop script | `go test -v -race ./test/chaos/...` (`test/chaos/pod_kill_loop.sh` for K8s) | **PASS (6a–6c) / SCRIPTED (6d)** | Fixed `output.Sink` silently ignoring write errors on `ENOSPC`; now tracks `WriteErrors()`, buffers up to 256 records in memory, emits rate-limited stderr health warnings, and triggers `OnWriteError`. |
 | **7. Performance & Overhead** | 7a CPU% idle/10k/50k/100k eps; 7b heap footprint; 7c completeness vs overhead table; 7d Falco/Tetragon comparison methodology | `go test -v ./test/... -run TestPerformanceOverheadMatrix` & `make bench` | **PASS** | See [BENCHMARKS.md](BENCHMARKS.md) for measured numbers (`3049 ns/op`, `0.10%` idle 1-core, `5.56%` node CPU at 100k eps). Falco/Tetragon not installed locally. |
 | **8. Graphify Audit** | Rebuild knowledge graph, verify 0 import cycles, inspect `monitorHealth()` betweenness and community cohesion | `graphify-out/GRAPH_REPORT.md` | **PASS** | Verified after final edits. |

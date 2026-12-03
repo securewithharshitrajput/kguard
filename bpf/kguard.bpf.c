@@ -260,9 +260,15 @@ int BPF_PROG(handle_connect, struct sock *sk)
 }
 
 // --- Inbound accepted connection ------------------------------------------
+/* inet_csk_accept's signature changed in Linux 6.12 to
+ * (struct sock *sk, struct proto_accept_arg *arg); kernels 4.11-6.11 used
+ * (sk, int flags, int *err, bool kern). The fexit return value is the only
+ * field we use, so we declare the modern 2-arg form and keep `arg` untyped
+ * (void *) to avoid depending on struct proto_accept_arg in vmlinux.h. `ret`
+ * must sit at the kernel's real arg count or the verifier rejects the program
+ * ("doesn't have 4-th argument"); see docs/TESTING.md real-kernel log. */
 SEC("fexit/inet_csk_accept")
-int BPF_PROG(handle_accept, struct sock *sk, int flags, int *err, bool kern,
-             struct sock *ret)
+int BPF_PROG(handle_accept, struct sock *sk, void *arg, struct sock *ret)
 {
     if (!ret)
         return 0;

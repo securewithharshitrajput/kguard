@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Multi-arch kguard build (linux/amd64, linux/arm64).
 # Requires no host compiler at runtime: CO-RE eBPF bytecode is embedded in the static Go binary.
-FROM --platform=$BUILDPLATFORM golang:1.23-bookworm AS builder
+FROM --platform=$BUILDPLATFORM golang:1.25-bookworm AS builder
 
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64

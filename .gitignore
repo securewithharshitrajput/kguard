@@ -16,7 +16,12 @@ bpf/vmlinux.h
 *.swp
 .DS_Store
 
-# keep replay test fixtures (override *.jsonl)
-!internal/rules/testdata/benign_replay.jsonl
-!test/testdata/attack_replay.jsonl
+# Keep committed replay/test fixtures under any testdata/ dir (override *.jsonl
+# above). Runtime logs like ./kguard.jsonl or /var/log/kguard.jsonl stay ignored
+# because they are not under a testdata/ directory. The repo-root testdata/*.jsonl
+# fixtures are consumed by tests that run the binary with cmd.Dir = repo root
+# (internal/rules TestReplayHarnessNegativeMismatch, test TestOfflineTriageCLIFallback)
+# and by `make test`, so they must be tracked or CI fails on a fresh checkout.
+!testdata/*.jsonl
+!**/testdata/*.jsonl
 graphify-out/
