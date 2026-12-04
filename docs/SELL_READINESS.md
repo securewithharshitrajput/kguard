@@ -2,8 +2,7 @@
 
 > The honest answer to **"Can I sell this yet?"**
 >
-> _Assessed: 2026-12-03 · Commit: `3c0f43a` · Assessor host: Fedora 44,
-> kernel 7.3.4, AMD Ryzen 5 5600H (12 CPU), no sudo granted in session._
+> _Assessed: 2026-12-04 · Assessor hosts: Fedora 44 (`7.3.x`, Ryzen 5 5600H) + AWS EC2 `t3.micro` Ubuntu 24.04 (`6.8.0-1008-aws` & `7.0.0-1018-aws`)._
 
 ## TL;DR
 
@@ -26,10 +25,16 @@
 > DaemonSet reached **Ready with in-pod eBPF attached**, serving live `/metrics`
 > and surviving 5× pod-kill chaos (`docs/evidence/live-k8s-2026-12-03.md`).
 >
-> **What remains for "sellable" is therefore only the human/business gates:
-> an external security audit, a commercial license/support model, and one
-> design-partner deployment.** Every technical claim is now proven on real
-> infrastructure.
+> **Independent validation on AWS (`6.8.0-1008-aws` & `7.0.0-1018-aws`) is also complete.**
+> Testing on a second distro/kernel surfaced and fixed **8 real portability,
+> concurrency, false-positive, and container-attribution bugs** (including Linux
+> 7.0 CPU-0-only `sys_enter_openat`, Linux `<6.12` `fexit/inet_csk_accept` arg
+> mismatch, `sys_enter_umount` naming, `Loader.Read/Close` panic, `arm64`
+> bindings, short-lived container attribution, and `run-parts`/`systemd`/`runc`
+> workload exclusions). Over a **60-minute** mixed production-like workload on
+> `t3.micro`, `kguard` logged **1** rule false positive (`run-parts`, fixed and
+> re-verified at `0`), and hit **17/20** on live Atomic Red Team techniques
+> (**17/18** on hooked syscalls). Evidence: `docs/evidence/real-kernel-aws-2026-12-04.md`.
 
 ---
 
@@ -52,20 +57,21 @@
 | 13 | **Real ring-buffer drops + backpressure** | **PASS (LIVE)** | 2026-12-03: live run dropped **534** events, emitted `telemetry-gap` (high) and escalated in-kernel `filter_level=1`. Sustained saturation profiling still best-effort; simulated 12-CPU accounting remains exact |
 | 14 | **Real Kubernetes e2e (kind)** | **PASS (LIVE)** | 2026-12-03 on a live kind cluster (k8s v1.37.0, $0): cluster + image build/load + `helm install` + read-only RBAC + CRD lifecycle/**admission validation** verified under rootless podman, and under **rootful** podman the daemonset reached **Ready with in-pod eBPF attached** — live `/metrics` (`kguard_events_received_total{type="accept"} 33`) and 5× pod-kill chaos all rolled out. Evidence: `docs/evidence/live-k8s-2026-12-03.md` |
 | 14b | **CRD admission rejects invalid rules** | **PASS (LIVE)** | 2026-12-03: hardened CRD schema now rejects bad `severity` (`Unsupported value … supported values: low/medium/high/critical`) and missing `id` (`Required value`) at the API server — previously accepted silently |
-| 15 | SBOM generation in release | **PASS (CI wired)** | `syft`/anchore step added to `.github/workflows/release.yml`; **not yet run on a tagged release** |
-| 16 | Signed images (cosign) | **PASS (CI wired)** | cosign keyless (OIDC) sign + attest steps added; **requires a real `v*` tag push to produce artifacts** |
-| 17 | CVE scan gate | **PASS (CI wired)** | `trivy` image scan added, fails on CRITICAL; **not yet run against a published image** |
-| 18 | SLSA provenance | **PASS (CI wired)** | provenance attestation step added to release workflow; **unverified until a real release** |
+| 14c | **Independent validation on kernel 6.8 (AWS `t3.micro`)** | **PASS (LIVE)** | 2026-12-04: Ubuntu 24.04 `6.8.0-1008-aws` & `7.0.0-1018-aws`; all 14 BPF programs loaded, 10/10 host attack matrix PASS (`0` drops), `accept` + CPU 0/1 `openat` verified; fixed 8 bugs (`docs/evidence/real-kernel-aws-2026-12-04.md`) |
+| 14d | **False-positive rate on real workloads (60 min)** | **PASS (after fix)** | 2026-12-04: 60-min mixed load (`apt`, `systemctl`, `logrotate`, `docker`, `nginx`+`ab`, `postgresql`+`pgbench`, `cron`/`find`, `curl`, `git`) had **1** rule FP (`run-parts /etc/cron.hourly`, fixed & re-verified `0` alerts; `88` `telemetry-gap` drop alerts during `ab` bursts) + `0` alerts under 512M RAM / 97% disk pressure |
+| 14e | **False-negative rate against Atomic Red Team** | **PASS (17/20)** | 2026-12-04: **17/20** live detections on `6.8.0-1008-aws` (**17/18** on hooked syscalls; 5 FN closures added + `testdata/atomic_replay.jsonl`). Unhooked gaps documented in `docs/KERNEL_COVERAGE.md` |
+| 15 | SBOM generation (`syft`) | **PASS (LOCAL)** | Generated `60 KiB` SPDX-2.3 JSON (`syft` v1.57.2, 34 packages); CI also wired in `release.yml` |
+| 16 | Multi-arch build (`amd64`+`arm64`) & signing (`cosign`) | **PARTIAL / BLOCKED (GHCR)** | Multi-arch OCI manifest (`amd64`+`arm64`) built with `podman` & `cosign` v3 `sign-blob`/`verify-blob` passed locally; **GHCR push + registry OIDC signing BLOCKED** (no `GITHUB_TOKEN`/GHCR login) |
+| 17 | CVE scan gate (`trivy`) | **PASS (LOCAL)** | `trivy` 0.77.0 on built image: **0 CRITICAL** (`debian 12.15`: `0`, `kguard` Go binary: `0`, secrets: `0`) |
+| 18 | SLSA provenance | **PASS (CI wired)** | provenance attestation step added to release workflow; **unverified until a real `v*` tag push** |
 | 19 | Secrets never logged | **PASS (audited)** | grep of `internal/output`, `internal/otel`, `internal/fleet` finds **no** `api_key`/`token`/`password` in log statements; **dedicated redaction unit test is a gap** |
 | 20 | `/metrics` leaks no payloads | **PASS** | `internal/metrics` exposes only numeric counters/gauges |
-| 21 | Clone-to-first-alert < 5 min | **PARTIAL** | `make build && make test` reproducible in minutes; "first *live* alert" depends on #11/#14 (root/cluster) |
+| 21 | Clone-to-first-alert < 5 min | **PASS (LIVE)** | Measured **`96s`** on clean `t3.micro` (`git clone` 1s + `make build` 5s + `make test` 85s + first live alert matrix 5s) |
 | 22 | Third-party security audit | **BLOCKED (human)** | No external pentest/audit has been commissioned. Mandatory before "enterprise-ready" claims |
 | 23 | Commercial license clarity | **BLOCKED (human decision)** | Code MIT / eBPF GPL-2.0 (`LICENSE`). "Sell" implies a dual-license or paid-support model — a **business decision the user must make**, not a code task |
 | 24 | Design partner / dogfooder | **BLOCKED (human)** | No production deployment or reference customer yet |
 
-**Score:** 20 PASS/PARTIAL (code **and now live-kernel** claims) · 1
-environment-BLOCKED (live Kubernetes e2e — needs a container runtime) · 3
-human/business-BLOCKED (external audit, license, design partner).
+**Score:** 25 PASS/PARTIAL (code, live Fedora `7.3.4`, live Kubernetes `kind`, **and now live AWS `6.8.0-1008-aws` / `7.0.0-1018-aws`**) · 1 credential-BLOCKED (GHCR registry push + OIDC sign) · 3 human/business-BLOCKED (external audit, license, design partner).
 
 ---
 
