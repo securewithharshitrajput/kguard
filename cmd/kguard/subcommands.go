@@ -255,20 +255,46 @@ func complianceCmd(args []string) {
 
 func auditCmd(args []string) {
 	if len(args) < 1 || args[0] != "verify" {
-		fmt.Fprintln(os.Stderr, "usage: kguard audit verify --log kguard.jsonl")
+		fmt.Fprintln(os.Stderr, "usage: kguard audit verify --log kguard.jsonl [--witness witness.jsonl,http://peer:9090] [--node name]")
 		os.Exit(2)
 	}
 	fs := flag.NewFlagSet("audit verify", flag.ExitOnError)
 	logPath := fs.String("log", "", "hash-chained JSONL audit log")
+	witness := fs.String("witness", "", "comma-separated witness logs (--witness-log files from peers) or peer URLs to check the log against")
+	node := fs.String("node", "", "fleet node name that wrote the log (optional; detects a replaced log)")
 	_ = fs.Parse(args[1:])
 	if *logPath == "" {
 		fatal("--log is required")
 	}
-	n, err := output.VerifyAuditLog(*logPath)
+	sources := splitCSV(*witness)
+	if len(sources) == 0 {
+		n, err := output.VerifyAuditLog(*logPath)
+		if err != nil {
+			fatal("audit verification failed: %v", err)
+		}
+		fmt.Printf("OK: verified %d hash-chained audit record(s) in %s\n", n, *logPath)
+		return
+	}
+
+	reports, err := loadWitnessReports(sources)
 	if err != nil {
 		fatal("audit verification failed: %v", err)
 	}
-	fmt.Printf("OK: verified %d hash-chained audit record(s) in %s\n", n, *logPath)
+	v, err := verifyWithWitnesses(*logPath, reports, *node)
+	for _, n := range v.Notices {
+		fmt.Fprintf(os.Stderr, "notice: %s\n", n)
+	}
+	if err != nil {
+		fatal("audit verification failed: %v", err)
+	}
+	r := v.Result
+	fmt.Printf("OK: verified %d hash-chained audit record(s) in %s\n", r.Records, *logPath)
+	fmt.Printf("    chain %s, newest record %d\n", shortHash(r.ChainID), r.HeadSeq)
+	fmt.Printf("    %d witness receipt(s) from %d peer(s) [%s] match; witnessed up to record %d (latest receipt %s)\n",
+		v.Receipts, len(v.Witnesses), strings.Join(v.Witnesses, ", "), r.LastWitnessedSeq, v.LastAt.UTC().Format(time.RFC3339))
+	if r.HeadSeq > r.LastWitnessedSeq {
+		fmt.Printf("    records %d-%d are hash-chained but not yet witnessed\n", r.LastWitnessedSeq+1, r.HeadSeq)
+	}
 }
 
 func readEventsJSONL(path string) ([]*events.Event, error) {

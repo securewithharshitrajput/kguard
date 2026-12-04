@@ -82,7 +82,7 @@ Commands:
   profile generate   Generate Seccomp, NetworkPolicy, and deviation rules
   profile diff       Compare new telemetry against a baseline log
   compliance report  Generate CIS/NSA-CISA/PCI-DSS/SOC2 compliance report
-  audit verify       Verify cryptographic hash-chain integrity of JSONL logs
+  audit verify       Verify hash-chain integrity of JSONL logs (optionally against peer witnesses)
   version            Print version
 
 Run "kguard <command> -h" for command flags.
@@ -105,6 +105,7 @@ func runCmd(args []string) {
 	observeOut := fs.String("observe-out", "./profiles", "directory for generated observe-mode profiles")
 	fleetNode := fs.String("fleet-node", "", "local node name for CRDT fleet gossip (defaults to hostname)")
 	fleetPeers := fs.String("fleet-peers", "", "comma-separated peer URLs (e.g. http://10.0.0.2:9090)")
+	witnessLog := fs.String("witness-log", "", "append audit-chain receipts witnessed for fleet peers to this file (peer-witnessed logs)")
 	k8sWatch := fs.Bool("k8s-watch", false, "watch KguardRule CRDs in-cluster and hot-reload rules")
 	proctreeMax := fs.Int("proctree-max", proctree.DefaultMaxEntries, "max processes tracked in LRU process tree")
 	_ = fs.Parse(args)
@@ -133,6 +134,13 @@ func runCmd(args []string) {
 		}
 		defer f.Close()
 		sink.JSONLog = f
+		if *auditChain {
+			if err := sink.ResumeAuditChain(*logPath); err != nil {
+				fmt.Fprintf(os.Stderr, "warning: cannot continue the audit chain in %s (%v); new records will not verify against it - use a new --log file\n", *logPath, err)
+			} else if h := sink.Head(); h.Seq > 0 {
+				fmt.Printf("audit chain resumed at record %d in %s\n", h.Seq, *logPath)
+			}
+		}
 	}
 
 	ld, err := loader.New(loader.Options{
@@ -161,6 +169,25 @@ func runCmd(args []string) {
 	spGuard := selfprotect.New(ld.ProgramIDs(), ld.MapIDs(), *pinMaps)
 	met := metrics.New()
 	fleetState := fleet.NewState(nodeName, version)
+	if *witnessLog != "" {
+		wf, err := os.OpenFile(*witnessLog, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0640)
+		if err != nil {
+			fatal("opening witness log: %v", err)
+		}
+		defer wf.Close()
+		fleetState.EnableWitnessLog(wf, fleet.DefaultWitnessInterval)
+		defer fleetState.FlushWitness()
+	}
+	fleetState.OnWitnessConflict(func(c fleet.WitnessConflict) {
+		fmt.Fprintf(os.Stderr, "kguard witness: %s on node %s: %s\n", c.Kind, c.NodeID, c.Detail)
+		if !c.Serious() {
+			return
+		}
+		r := witnessConflictRule
+		r.Description = fmt.Sprintf("Audit log of node %s: %s.", c.NodeID, c.Detail)
+		ev := &events.Event{Kind: events.KindBPF, Comm: "kguard", Op: "AUDIT_WITNESS_" + strings.ToUpper(c.Kind), Filename: c.NodeID, TsNs: uint64(time.Now().UnixNano())}
+		sink.Alert(ev, []rules.Rule{r}, r.Description)
+	})
 	var otlpExp *otel.Exporter
 	if *otlpEndpoint != "" {
 		otlpExp = otel.NewExporter(*otlpEndpoint, "kguard", nodeName)
@@ -187,6 +214,7 @@ func runCmd(args []string) {
 		})
 		met.RegisterHandler("/api/v1/fleet", fleetState.HandleSummary)
 		met.RegisterHandler("/api/v1/fleet/gossip", fleetState.HandleGossip)
+		met.RegisterHandler("/api/v1/fleet/witness", fleetState.HandleWitness)
 		srv := met.ListenAndServe(*metricsAddr)
 		defer func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -317,6 +345,15 @@ func runCmd(args []string) {
 	}
 }
 
+// witnessConflictRule is the synthetic alert raised when a peer's audit chain
+// goes backwards or forks compared with what this node witnessed.
+var witnessConflictRule = rules.Rule{
+	ID:         "audit-witness-conflict",
+	Severity:   rules.SevCritical,
+	Mitre:      "T1070",
+	Compliance: []string{"PCI-DSS-10.3.2", "SOC2-CC7.2"},
+}
+
 func monitorHealth(
 	ld *loader.Loader,
 	sp *selfprotect.Guard,
@@ -368,6 +405,11 @@ func monitorHealth(
 				r := selfprotect.TamperRule
 				r.Description = err.Error()
 				sink.Alert(gapEv, []rules.Rule{r}, err.Error())
+			}
+			if sink.AuditChain {
+				if h := sink.Head(); h.Seq > 0 {
+					fl.RecordAuditHead(h.ChainID, h.Seq, h.Hash)
+				}
 			}
 			if otlpExp != nil {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

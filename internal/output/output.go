@@ -4,7 +4,6 @@
 package output
 
 import (
-	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,7 +12,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"strings"
 	"sync"
 	"time"
 
@@ -61,6 +59,7 @@ type Sink struct {
 
 	seq          uint64
 	prevHash     string
+	chainID      string
 	writeErrors  uint64
 	lastWriteErr string
 	lastWarnAt   time.Time
@@ -187,6 +186,9 @@ func (s *Sink) writeJSON(v any) {
 			return
 		}
 		s.prevHash = h
+		if s.seq == 1 {
+			s.chainID = h
+		}
 		out = append(eb, '\n')
 	} else {
 		out = append(b, '\n')
@@ -220,45 +222,8 @@ func chainHash(seq uint64, prevHash string, payload []byte) string {
 // VerifyAuditLog verifies every line of a hash-chained JSONL audit file.
 // Returns the number of verified records or an error pointing to the tampered line.
 func VerifyAuditLog(path string) (int, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return 0, err
-	}
-	defer f.Close()
-
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	expectedPrev := genesisHash
-	var expectedSeq uint64
-	count := 0
-
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
-		}
-		expectedSeq++
-		var env AuditEnvelope
-		if err := json.Unmarshal([]byte(line), &env); err != nil {
-			return count, fmt.Errorf("line %d: invalid audit envelope: %w", expectedSeq, err)
-		}
-		if env.Seq != expectedSeq {
-			return count, fmt.Errorf("line %d: seq=%d, want %d", expectedSeq, env.Seq, expectedSeq)
-		}
-		if env.PrevHash != expectedPrev {
-			return count, fmt.Errorf("line %d: prev_hash mismatch (got %s, want %s)", expectedSeq, env.PrevHash, expectedPrev)
-		}
-		wantHash := chainHash(env.Seq, env.PrevHash, env.Payload)
-		if env.Hash != wantHash {
-			return count, fmt.Errorf("line %d: hash mismatch (tampered payload)", expectedSeq)
-		}
-		expectedPrev = env.Hash
-		count++
-	}
-	if err := sc.Err(); err != nil {
-		return count, err
-	}
-	return count, nil
+	res, err := VerifyAuditLogAgainst(path, nil)
+	return res.Records, err
 }
 
 func (s *Sink) postWebhook(a *Alert) {

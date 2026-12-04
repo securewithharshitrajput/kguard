@@ -55,8 +55,11 @@ and is exactly what kguard is built to observe.
   agents (Cilium, Tetragon) are explicitly excluded to avoid false positives
   (`selfprotect_regression_test.go`).
 - **Tamper-evident audit trail.** `--audit-chain` writes SHA-256 hash-chained
-  JSONL; `kguard audit verify` detects any post-hoc edit, truncation, or
-  reordering.
+  JSONL; `kguard audit verify` detects any post-hoc edit, deletion, or
+  reordering inside the file. Cutting records off the end, or rewriting the
+  file and recomputing every hash, needs the peer witnesses
+  (`--witness-log`, `kguard audit verify --witness`) to detect - see §6 and
+  `docs/WITNESSED_AUDIT.md`.
 
 ---
 
@@ -147,19 +150,30 @@ not of kguard specifically, and is why the agent surface is kept minimal.
 
 The audit trail is **hash-chained, not signed.**
 
-- **What the chain proves:** integrity and continuity. Any edit, deletion,
-  truncation, or reordering of already-written records breaks the SHA-256 link
-  and is caught by `kguard audit verify`.
+- **What the chain proves:** integrity and continuity. Any edit, deletion, or
+  reordering of already-written records breaks the SHA-256 link and is caught
+  by `kguard audit verify`. Truncation at the end does **not** break the link
+  (the shorter file is still a valid chain); only an off-host anchor catches it.
 - **What the chain does NOT prove:** origin authenticity. A hash chain has no
   secret key, so an attacker with write access to the log file (i.e. local
   root, which kguard requires anyway) can discard the file and start a **new,
   internally-valid chain** from the moment of compromise. Downstream consumers
   would see a continuous chain and not know a prefix was dropped unless they
   anchored the previous head out-of-band.
-- **Mitigation / roadmap:** ship each chain head to an append-only external
-  sink (SIEM, OTLP collector, or a signing service) in near-real-time so the
-  pre-compromise prefix is anchored off-host. Cryptographic *signing* of chain
-  heads (origin authenticity) is a tracked roadmap item, not a current claim.
+- **Mitigation (implemented): peer-witnessed heads.** Each node publishes its
+  chain head (chain ID = hash of record 1, seq, hash) in fleet gossip every
+  10 s (the head is refreshed every 2 s). Peers keep receipts
+  (`--witness-log`) and raise a CRITICAL `audit-witness-conflict` alert if a node's chain goes backwards or forks.
+  `kguard audit verify --log X --witness <files|peer URLs> --node N` fails if a
+  witnessed record is missing (truncation/rollback), has a different hash
+  (rewrite), or if witnesses hold N's receipts but none for this file
+  (replacement). The pre-compromise prefix is therefore anchored on other
+  machines. Remaining gaps: records written in the last gossip interval
+  before the agent is stopped are unwitnessed; a node with **no** peers has no
+  witness; receipts are not signed, so a malicious *peer* can relay a false
+  head for another node (this surfaces as a conflict, never as a clean pass).
+  Cryptographic *signing* of chain heads (origin authenticity) is still a
+  roadmap item, not a current claim.
 
 This limitation is stated plainly in the README and `SELL_READINESS.md`; do not
 market the audit chain as "tamper-proof" — it is "tamper-**evident** against a
@@ -213,7 +227,9 @@ non-root adversary, and off-host-anchorable against root."
       kernel allows (`CAP_BPF`+`CAP_PERFMON`).
 - [ ] Restrict `KguardRule`/`KguardPolicy` **write** RBAC to a reviewed GitOps
       path; treat CRD write as "can disable the IDS."
-- [ ] Ship audit-chain heads off-host in near-real-time (anchor the prefix).
+- [ ] Anchor audit-chain heads off-host: run with `--fleet-peers` and
+      `--witness-log` on at least two nodes, and keep witness logs as long as
+      the audit logs (CERT-In: 180 days).
 - [ ] Mount webhook/OTLP secrets read-only from Kubernetes Secrets; confirm
       redaction in logs and `/metrics`.
 - [ ] Run kguard's own supply-chain gates (SBOM, signature verify, CVE scan —

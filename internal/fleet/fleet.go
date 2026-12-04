@@ -24,6 +24,12 @@ type NodeSummary struct {
 	DropsTotal   uint64            `json:"drops_total"`
 	AlertsByRule map[string]uint64 `json:"alerts_by_rule"`
 	UpdatedAtNs  int64             `json:"updated_at_ns"`
+
+	// Head of the node's hash-chained audit log, published so peers can
+	// witness it (see witness.go). Empty when audit chaining is off.
+	AuditChainID string `json:"audit_chain_id,omitempty"`
+	AuditSeq     uint64 `json:"audit_seq,omitempty"`
+	AuditHash    string `json:"audit_hash,omitempty"`
 }
 
 // State is a thread-safe CRDT state map keyed by NodeID.
@@ -31,6 +37,7 @@ type State struct {
 	mu     sync.RWMutex
 	selfID string
 	nodes  map[string]*NodeSummary
+	wb     witnessBook
 }
 
 // NewState initializes a CRDT fleet State for selfID.
@@ -38,6 +45,7 @@ func NewState(selfID, version string) *State {
 	s := &State{
 		selfID: selfID,
 		nodes:  make(map[string]*NodeSummary),
+		wb:     newWitnessBook(),
 	}
 	s.nodes[selfID] = &NodeSummary{
 		NodeID:       selfID,
@@ -82,12 +90,17 @@ func (s *State) RecordAlert(ruleID string) {
 // Merge joins remote node summaries into local state using CRDT semantics:
 // monotonic counters take max(), metadata takes latest UpdatedAtNs (LWW).
 func (s *State) Merge(remote []NodeSummary) {
+	var pend witnessPending
+	defer func() { s.wb.deliver(pend) }()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	for _, r := range remote {
 		if r.NodeID == "" {
 			continue
+		}
+		if r.NodeID != s.selfID && r.AuditHash != "" {
+			s.wb.observe(s.selfID, r, &pend)
 		}
 		cur, ok := s.nodes[r.NodeID]
 		if !ok {
@@ -115,6 +128,11 @@ func (s *State) Merge(remote []NodeSummary) {
 			cur.Healthy = r.Healthy
 			if r.Version != "" {
 				cur.Version = r.Version
+			}
+			if r.AuditHash != "" {
+				cur.AuditChainID = r.AuditChainID
+				cur.AuditSeq = r.AuditSeq
+				cur.AuditHash = r.AuditHash
 			}
 		}
 	}
