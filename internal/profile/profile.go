@@ -70,8 +70,31 @@ func (o *Observer) Record(e *events.Event) {
 			Syscalls:     make(map[string]bool),
 			Egress:       make(map[string]Endpoint),
 		}
-		// Base minimal POSIX syscalls required by Go/Linux runtime startup.
-		for _, base := range []string{"read", "write", "close", "fstat", "mmap", "mprotect", "munmap", "brk", "rt_sigaction", "rt_sigprocmask", "exit", "exit_group", "futex", "clock_gettime", "getpid"} {
+		// Base minimal POSIX + OCI container-runtime startup syscalls required by
+		// runc init, musl/glibc dynamic linking, and Go runtimes. Dangerous
+		// syscalls (ptrace, bpf, mount, setns, init_module, kexec_load, etc.)
+		// remain denied by SCMP_ACT_ERRNO unless explicitly observed.
+		for _, base := range []string{
+			"access", "arch_prctl", "brk", "capget", "chdir", "chmod", "chown",
+			"clock_gettime", "clock_nanosleep", "clone3", "close", "close_range",
+			"dup", "dup2", "dup3", "epoll_create1", "epoll_ctl", "epoll_pwait",
+			"epoll_pwait2", "epoll_wait", "exit", "exit_group", "faccessat", "faccessat2", "fchdir",
+			"fchmod", "fchmodat", "fchown", "fchownat", "fcntl", "fdatasync",
+			"flock", "fork", "fstat", "fstatfs", "fsync", "futex", "getcwd",
+			"getdents64", "getegid", "geteuid", "getgid", "getgroups", "getpeername",
+			"getpid", "getppid", "getrandom", "getresgid", "getresuid", "getrlimit", "getsockname",
+			"getsockopt", "gettid", "gettimeofday", "getuid", "ioctl", "kill",
+			"lseek", "lstat", "madvise", "membarrier", "mmap", "mprotect", "mremap", "munmap",
+			"nanosleep", "newfstatat", "open", "pipe", "pipe2", "poll", "ppoll",
+			"prctl", "pread64", "prlimit64", "pselect6", "pwrite64", "read",
+			"readlink", "readlinkat", "readv", "recvfrom", "recvmsg", "rseq",
+			"rt_sigaction", "rt_sigprocmask", "rt_sigreturn", "sched_getaffinity",
+			"sched_yield", "seccomp", "select", "sendmsg", "sendto", "set_robust_list",
+			"set_tid_address", "setgroups", "setregid", "setresgid", "setresuid", "setreuid",
+			"setsockopt", "shutdown", "sigaltstack", "socketpair",
+			"stat", "statfs", "statx", "sysinfo", "tgkill", "umask", "uname",
+			"vfork", "wait4", "waitid", "write", "writev",
+		} {
 			b.Syscalls[base] = true
 		}
 		o.workloads[wl] = b
@@ -113,6 +136,22 @@ func (o *Observer) Record(e *events.Event) {
 		}
 	case events.KindBPF:
 		b.Syscalls["bpf"] = true
+	case events.KindIoUring:
+		b.Syscalls["io_uring_"+e.Op] = true
+	case events.KindFsconfig:
+		b.Syscalls["fsconfig"] = true
+	case events.KindChdir:
+		b.Syscalls["chdir"] = true
+	case events.KindModuleLoad:
+		if e.Op != "" {
+			b.Syscalls[e.Op] = true
+		}
+	case events.KindUnlink:
+		b.Syscalls["unlinkat"] = true
+	case events.KindNamespace:
+		if e.Op != "" {
+			b.Syscalls[e.Op] = true
+		}
 	}
 }
 

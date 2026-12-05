@@ -58,6 +58,18 @@ func ExplainAlert(r rules.Rule, e *events.Event, g *provenance.Graph) string {
 		parts = append(parts, fmt.Sprintf("%s invoked privilege syscall %s (target_uid=%d).", who, e.Op, e.TargetUid))
 	case events.KindBPF:
 		parts = append(parts, fmt.Sprintf("%s invoked bpf(%s) object=%q id=%d.", who, e.Op, e.Filename, e.AuxID))
+	case events.KindIoUring:
+		parts = append(parts, fmt.Sprintf("%s invoked io_uring_%s (fd=%d, to_submit=%d, min_complete=%d).", who, e.Op, e.AuxID, e.ToSubmit, e.MinComplete))
+	case events.KindFsconfig:
+		parts = append(parts, fmt.Sprintf("%s invoked fsconfig(%s) key=%q key_len=%d value_len=%d.", who, e.Op, e.Filename, e.KeyLen, e.ValueLen))
+	case events.KindChdir:
+		parts = append(parts, fmt.Sprintf("%s changed working directory to %q.", who, e.Filename))
+	case events.KindModuleLoad:
+		parts = append(parts, fmt.Sprintf("%s invoked %s (module=%q, fd=%d).", who, e.Op, e.Filename, e.AuxID))
+	case events.KindUnlink:
+		parts = append(parts, fmt.Sprintf("%s unlinked path %q.", who, e.Filename))
+	case events.KindNamespace:
+		parts = append(parts, fmt.Sprintf("%s invoked %s with flags=0x%x.", who, e.Op, e.Flags))
 	default:
 		parts = append(parts, fmt.Sprintf("%s emitted %s event.", who, e.Kind.String()))
 	}

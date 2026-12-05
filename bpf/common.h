@@ -6,28 +6,34 @@
 
 #define TASK_COMM_LEN 16
 #define MAX_FILENAME_LEN 256
-#define MAX_ARGS_LEN 256
+#define MAX_ARGS_LEN 2048
 #define MAX_TARGET_LEN 128
 
 #define MAX_FILE_PREFIXES 16
 #define MAX_PREFIX_LEN 60
-#define MAX_EVENT_KINDS 12
+#define MAX_EVENT_KINDS 20
 
 // Event kinds. Keep in sync with internal/events/types.go.
 enum event_kind {
-    EVENT_EXEC    = 1,
-    EVENT_EXIT    = 2,
-    EVENT_CONNECT = 3,
-    EVENT_ACCEPT  = 4,
-    EVENT_FILE    = 5,
-    EVENT_MOUNT   = 6,
-    EVENT_UMOUNT  = 7,
-    EVENT_PTRACE  = 8,
-    EVENT_PRIV    = 9,
-    EVENT_BPF     = 10,
+    EVENT_EXEC        = 1,
+    EVENT_EXIT        = 2,
+    EVENT_CONNECT     = 3,
+    EVENT_ACCEPT      = 4,
+    EVENT_FILE        = 5,
+    EVENT_MOUNT       = 6,
+    EVENT_UMOUNT      = 7,
+    EVENT_PTRACE      = 8,
+    EVENT_PRIV        = 9,
+    EVENT_BPF         = 10,
+    EVENT_IO_URING    = 11,
+    EVENT_FSCONFIG    = 12,
+    EVENT_CHDIR       = 13,
+    EVENT_MODULE_LOAD = 14,
+    EVENT_UNLINK      = 15,
+    EVENT_NAMESPACE   = 16,
 };
 
-// Sub-kinds for EVENT_PTRACE and EVENT_PRIV.
+// Sub-kinds for EVENT_PTRACE, EVENT_PRIV, EVENT_IO_URING, EVENT_MODULE_LOAD, EVENT_NAMESPACE.
 enum ptrace_sub_kind {
     PTRACE_OP_PTRACE   = 1,
     PTRACE_OP_VM_READV = 2,
@@ -39,12 +45,29 @@ enum priv_sub_kind {
     PRIV_OP_CAPSET = 3,
 };
 
+enum io_uring_sub_kind {
+    IO_URING_OP_SETUP    = 1,
+    IO_URING_OP_ENTER    = 2,
+    IO_URING_OP_REGISTER = 3,
+};
+
+enum module_sub_kind {
+    MODULE_OP_INIT  = 1,
+    MODULE_OP_FINIT = 2,
+};
+
+enum namespace_sub_kind {
+    NS_OP_SETNS   = 1,
+    NS_OP_UNSHARE = 2,
+};
+
 // Runtime filter & self-exclusion config updated from userspace.
 struct kguard_config {
     __u32 self_pid;        // kguard PID to ignore (prevents self-monitoring feedback loops)
     __u32 filter_level;    // 0=normal, 1=backpressure (prefixes only), 2=critical-only
     __u32 filter_open_all; // 0=only matching prefixes, 1=stream all openat when filter_level==0
     __u32 num_prefixes;    // active entries in file_prefix_map (<= MAX_FILE_PREFIXES)
+    __u32 host_mnt_ns_inum; // mount-namespace inode of PID 1; 0 disables in-kernel container detection
 };
 
 // Prefix rule pushed to file_prefix_map for in-kernel openat filtering.
@@ -58,6 +81,8 @@ struct kguard_stats {
     __u64 received[MAX_EVENT_KINDS];
     __u64 dropped;
     __u64 filtered;
+    __u64 ringbuf_reserve_failures;  // bpf_ringbuf_reserve returned NULL
+    __u64 string_read_failures;      // bpf_probe_read_user_str returned < 0
 };
 
 // One fixed-size record per event, sent through the ring buffer.
@@ -65,7 +90,8 @@ struct kguard_stats {
 struct event {
     __u8  kind;        // enum event_kind
     __u8  sub_kind;    // enum ptrace_sub_kind / priv_sub_kind
-    __u8  _pad[2];
+    __u8  in_container; // 1 if task mount-ns != host PID 1 mount-ns (set in-kernel)
+    __u8  _pad[1];
     __u32 pid;         // process (thread group) id
     __u32 ppid;        // parent pid
     __u32 uid;         // real user id

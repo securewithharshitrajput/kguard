@@ -5,6 +5,7 @@
 package loader
 
 import (
+	"syscall"
 	"errors"
 	"fmt"
 	"os"
@@ -19,20 +20,21 @@ import (
 	"github.com/harry/kguard/internal/events"
 )
 
-//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -cc clang -cflags "-O2 -g -Wall -Wno-missing-declarations -Wno-address-of-packed-member" -target native kguard ../../bpf/kguard.bpf.c -- -I../../bpf
+//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -cc clang -cflags "-O2 -g -Wall -Wno-missing-declarations -Wno-address-of-packed-member" -target amd64,arm64 kguard ../../bpf/kguard.bpf.c -- -I../../bpf
 
 const (
 	maxFilePrefixes = 16
 	maxPrefixLen    = 60
-	maxEventKinds   = 12
+	maxEventKinds   = 20
 )
 
 // bpfConfig mirrors `struct kguard_config` in bpf/common.h.
 type bpfConfig struct {
-	SelfPID       uint32
-	FilterLevel   uint32
-	FilterOpenAll uint32
-	NumPrefixes   uint32
+	SelfPID        uint32
+	FilterLevel    uint32
+	FilterOpenAll  uint32
+	NumPrefixes    uint32
+	HostMntNSInum  uint32
 }
 
 // bpfPathPrefix mirrors `struct path_prefix` in bpf/common.h.
@@ -43,17 +45,21 @@ type bpfPathPrefix struct {
 
 // bpfStats mirrors `struct kguard_stats` in bpf/common.h.
 type bpfStats struct {
-	Received [maxEventKinds]uint64
-	Dropped  uint64
-	Filtered uint64
+	Received               [maxEventKinds]uint64
+	Dropped                uint64
+	Filtered               uint64
+	RingbufReserveFailures uint64
+	StringReadFailures     uint64
 }
 
 // Stats holds aggregated kernel-side telemetry counts across all CPUs.
 type Stats struct {
-	ReceivedByKind map[events.Kind]uint64
-	TotalReceived  uint64
-	Dropped        uint64
-	Filtered       uint64
+	ReceivedByKind         map[events.Kind]uint64
+	TotalReceived          uint64
+	Dropped                uint64
+	Filtered               uint64
+	RingbufReserveFailures uint64
+	StringReadFailures     uint64
 }
 
 // Options configures eBPF attachment and in-kernel filtering behavior.
@@ -66,12 +72,14 @@ type Options struct {
 
 // Loader owns the loaded objects and attached links.
 type Loader struct {
-	objs   kguardObjects
-	links  []link.Link
-	reader *ringbuf.Reader
+	objs     kguardObjects
+	links    []link.Link
+	extraFDs []int
+	reader   *ringbuf.Reader
 
-	cfgMu sync.Mutex
-	cfg   bpfConfig
+	readerMu sync.RWMutex
+	cfgMu    sync.Mutex
+	cfg      bpfConfig
 }
 
 // New removes the memlock limit, loads the objects, applies initial filter
@@ -108,7 +116,8 @@ func New(opts ...Options) (*Loader, error) {
 	}
 
 	l.cfg = bpfConfig{
-		SelfPID: uint32(os.Getpid()),
+		SelfPID:       uint32(os.Getpid()),
+		HostMntNSInum: hostMntNSInum(),
 	}
 	if opt.FilterOpenAll {
 		l.cfg.FilterOpenAll = 1
@@ -138,25 +147,39 @@ func New(opts ...Options) (*Loader, error) {
 	return l, nil
 }
 
-// HookBinder abstracts tracepoint and fentry attachment so F5 unavailable-hook
+// HookBinder abstracts tracepoint, kprobe, and fentry attachment so F5 unavailable-hook
 // recovery can be tested without root / CAP_BPF.
 type HookBinder interface {
 	AttachTracepoint(group, name string, prog *ebpf.Program) (link.Link, error)
 	AttachTracing(prog *ebpf.Program) (link.Link, error)
+	AttachKretprobe(symbol string, prog *ebpf.Program) (link.Link, error)
 }
 
-type kernelHookBinder struct{}
+type kernelHookBinder struct {
+	extraFDs *[]int
+}
 
-func (kernelHookBinder) AttachTracepoint(group, name string, prog *ebpf.Program) (link.Link, error) {
-	return link.Tracepoint(group, name, prog, nil)
+func (k kernelHookBinder) AttachTracepoint(group, name string, prog *ebpf.Program) (link.Link, error) {
+	lk, err := link.Tracepoint(group, name, prog, nil)
+	if err != nil {
+		return nil, err
+	}
+	if fds, extraErr := attachTracepointExtraCPUs(group, name, prog); extraErr == nil && len(fds) > 0 && k.extraFDs != nil {
+		*k.extraFDs = append(*k.extraFDs, fds...)
+	}
+	return lk, nil
 }
 
 func (kernelHookBinder) AttachTracing(prog *ebpf.Program) (link.Link, error) {
 	return link.AttachTracing(link.TracingOptions{Program: prog})
 }
 
+func (kernelHookBinder) AttachKretprobe(symbol string, prog *ebpf.Program) (link.Link, error) {
+	return link.Kretprobe(symbol, prog, nil)
+}
+
 func (l *Loader) attach() error {
-	_, err := l.attachWithBinder(kernelHookBinder{}, os.Stderr)
+	_, err := l.attachWithBinder(kernelHookBinder{extraFDs: &l.extraFDs}, os.Stderr)
 	return err
 }
 
@@ -192,16 +215,24 @@ func (l *Loader) attachWithBinder(binder HookBinder, warnOut *os.File) (AttachRe
 		name  string
 		prog  *ebpf.Program
 	}{
-		{"syscalls", "sys_enter_openat", l.objs.HandleOpenat},
-		{"syscalls", "sys_enter_openat2", l.objs.HandleOpenat2},
 		{"syscalls", "sys_enter_mount", l.objs.HandleMount},
-		{"syscalls", "sys_enter_umount2", l.objs.HandleUmount},
+		{"syscalls", "sys_enter_umount", l.objs.HandleUmount},
 		{"syscalls", "sys_enter_ptrace", l.objs.HandlePtrace},
 		{"syscalls", "sys_enter_process_vm_readv", l.objs.HandleProcessVmReadv},
 		{"syscalls", "sys_enter_setuid", l.objs.HandleSetuid},
 		{"syscalls", "sys_enter_setgid", l.objs.HandleSetgid},
 		{"syscalls", "sys_enter_capset", l.objs.HandleCapset},
 		{"syscalls", "sys_enter_bpf", l.objs.HandleBpf},
+		{"syscalls", "sys_enter_io_uring_setup", l.objs.HandleIoUringSetup},
+		{"syscalls", "sys_enter_io_uring_enter", l.objs.HandleIoUringEnter},
+		{"syscalls", "sys_enter_io_uring_register", l.objs.HandleIoUringRegister},
+		{"syscalls", "sys_enter_fsconfig", l.objs.HandleFsconfig},
+		{"syscalls", "sys_enter_chdir", l.objs.HandleChdir},
+		{"syscalls", "sys_enter_init_module", l.objs.HandleInitModule},
+		{"syscalls", "sys_enter_finit_module", l.objs.HandleFinitModule},
+		{"syscalls", "sys_enter_unlinkat", l.objs.HandleUnlinkat},
+		{"syscalls", "sys_enter_setns", l.objs.HandleSetns},
+		{"syscalls", "sys_enter_unshare", l.objs.HandleUnshare},
 	}
 	for _, tp := range optionalTP {
 		lk, err := binder.AttachTracepoint(tp.group, tp.name, tp.prog)
@@ -219,6 +250,31 @@ func (l *Loader) attachWithBinder(binder HookBinder, warnOut *os.File) (AttachRe
 		}
 	}
 
+	if fo, err := binder.AttachTracing(l.objs.HandleOpenat); err != nil {
+		msg := fmt.Sprintf("warning: do_sys_openat2 hook unavailable (falling back to sys_enter_openat2): %v", err)
+		res.Warnings = append(res.Warnings, msg)
+		if warnOut != nil {
+			fmt.Fprintln(warnOut, msg)
+		}
+		if tp, tpErr := binder.AttachTracepoint("syscalls", "sys_enter_openat2", l.objs.HandleOpenat2); tpErr != nil {
+			tpMsg := fmt.Sprintf("warning: syscalls/sys_enter_openat2 hook unavailable: %v", tpErr)
+			res.Warnings = append(res.Warnings, tpMsg)
+			if warnOut != nil {
+				fmt.Fprintln(warnOut, tpMsg)
+			}
+		} else {
+			if tp != nil {
+				l.links = append(l.links, tp)
+			}
+			res.Attached++
+		}
+	} else {
+		if fo != nil {
+			l.links = append(l.links, fo)
+		}
+		res.Attached++
+	}
+
 	if fc, err := binder.AttachTracing(l.objs.HandleConnect); err != nil {
 		msg := fmt.Sprintf("warning: tcp_connect hook unavailable (network connect events off): %v", err)
 		res.Warnings = append(res.Warnings, msg)
@@ -231,7 +287,7 @@ func (l *Loader) attachWithBinder(binder HookBinder, warnOut *os.File) (AttachRe
 		}
 		res.Attached++
 	}
-	if fa, err := binder.AttachTracing(l.objs.HandleAccept); err != nil {
+	if fa, err := binder.AttachKretprobe("inet_csk_accept", l.objs.HandleAccept); err != nil {
 		msg := fmt.Sprintf("warning: inet_csk_accept hook unavailable (network accept events off): %v", err)
 		res.Warnings = append(res.Warnings, msg)
 		if warnOut != nil {
@@ -292,6 +348,33 @@ func (l *Loader) writeConfigLocked() error {
 	return nil
 }
 
+// SetInitialized flips the kernel-side initialized_map gate to 1 so hooks begin
+// emitting events. Callers should invoke this ONLY after all hooks are attached and
+// the ring-buffer consumer is running.
+func (l *Loader) SetInitialized() error {
+	if l.objs.InitializedMap == nil {
+		return nil
+	}
+	var zero uint32
+	one := uint32(1)
+	if err := l.objs.InitializedMap.Put(&zero, &one); err != nil {
+		return fmt.Errorf("update initialized_map: %w", err)
+	}
+	return nil
+}
+
+// hostMntNSInum returns the mount-namespace inode of PID 1, used by the eBPF
+// programs to flag any task in a different mount namespace as containerized.
+// Returns 0 (detection disabled) if it cannot be read, e.g. when kguard itself
+// runs inside a container without host PID visibility.
+func hostMntNSInum() uint32 {
+	var st syscall.Stat_t
+	if err := syscall.Stat("/proc/1/ns/mnt", &st); err != nil {
+		return 0
+	}
+	return uint32(st.Ino)
+}
+
 // Stats aggregates per-CPU telemetry counters from the kernel stats_map.
 func (l *Loader) Stats() (Stats, error) {
 	var zero uint32
@@ -305,6 +388,8 @@ func (l *Loader) Stats() (Stats, error) {
 	for _, cpu := range perCPU {
 		out.Dropped += cpu.Dropped
 		out.Filtered += cpu.Filtered
+		out.RingbufReserveFailures += cpu.RingbufReserveFailures
+		out.StringReadFailures += cpu.StringReadFailures
 		for k := 1; k < maxEventKinds; k++ {
 			if cpu.Received[k] > 0 {
 				kind := events.Kind(k)
@@ -341,6 +426,16 @@ func (l *Loader) ProgramIDs() []uint32 {
 		l.objs.HandleSetgid,
 		l.objs.HandleCapset,
 		l.objs.HandleBpf,
+		l.objs.HandleIoUringSetup,
+		l.objs.HandleIoUringEnter,
+		l.objs.HandleIoUringRegister,
+		l.objs.HandleFsconfig,
+		l.objs.HandleChdir,
+		l.objs.HandleInitModule,
+		l.objs.HandleFinitModule,
+		l.objs.HandleUnlinkat,
+		l.objs.HandleSetns,
+		l.objs.HandleUnshare,
 	}
 	var ids []uint32
 	for _, p := range progs {
@@ -361,6 +456,9 @@ func (l *Loader) MapIDs() []uint32 {
 	maps := []*ebpf.Map{
 		l.objs.Events,
 		l.objs.Scratch,
+		l.objs.ZeroEventMap,
+		l.objs.FsconfigScratch,
+		l.objs.InitializedMap,
 		l.objs.ConfigMap,
 		l.objs.FilePrefixMap,
 		l.objs.StatsMap,
@@ -389,6 +487,7 @@ func (l *Loader) PinMaps(dir string) error {
 		"config_map":      l.objs.ConfigMap,
 		"file_prefix_map": l.objs.FilePrefixMap,
 		"stats_map":       l.objs.StatsMap,
+		"initialized_map": l.objs.InitializedMap,
 	}
 	for name, m := range pins {
 		if m == nil {
@@ -406,7 +505,13 @@ func (l *Loader) PinMaps(dir string) error {
 // Read blocks for the next raw event record. It returns ringbuf.ErrClosed
 // after Close is called, which the caller should treat as a clean shutdown.
 func (l *Loader) Read() ([]byte, error) {
-	rec, err := l.reader.Read()
+	l.readerMu.RLock()
+	rd := l.reader
+	l.readerMu.RUnlock()
+	if rd == nil {
+		return nil, ringbuf.ErrClosed
+	}
+	rec, err := rd.Read()
 	if err != nil {
 		return nil, err
 	}
@@ -420,13 +525,18 @@ func Closed(err error) bool {
 
 // Close detaches everything and frees resources. Safe to call more than once.
 func (l *Loader) Close() {
-	if l.reader != nil {
-		l.reader.Close()
-		l.reader = nil
+	l.readerMu.Lock()
+	rd := l.reader
+	l.reader = nil
+	l.readerMu.Unlock()
+	if rd != nil {
+		rd.Close()
 	}
 	for _, lk := range l.links {
 		lk.Close()
 	}
 	l.links = nil
+	closeFDs(l.extraFDs)
+	l.extraFDs = nil
 	l.objs.Close()
 }

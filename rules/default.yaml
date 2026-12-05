@@ -47,6 +47,7 @@ rules:
       event: exec
       comm: [curl, wget]
       args_contains: ["|sh", "| sh", "|bash", "| bash", "-O-", "-qO-"]
+      not_parent_comm: [50-motd-news]
 
   - id: read-etc-shadow
     description: A non-system process opened /etc/shadow (credential dumping).
@@ -57,6 +58,7 @@ rules:
       event: file
       file_prefix: [/etc/shadow]
       min_uid: 1000
+      not_comm: [sudo, su, passwd, unix_chkpwd, chage, chsh, chfn, sshd, sshd-session]
 
   - id: modify-authorized-keys
     description: A process touched an SSH authorized_keys file (possible backdoor).
@@ -66,6 +68,7 @@ rules:
     match:
       event: file
       file_contains: [/.ssh/authorized_keys]
+      not_comm: [sshd, sshd-session]
 
   - id: modify-persistence
     description: A process wrote to a cron or systemd location (persistence).
@@ -79,6 +82,7 @@ rules:
         - /var/spool/cron
         - /etc/systemd/system/
         - /etc/init.d/
+      not_comm: [systemd, systemd-sysv-ge, systemd-generat, systemd-tmpfile, cron, crond, anacron, run-parts, systemctl, dpkg, apt, apt-get, nginx, rsyslogd, logrotate]
 
   - id: connect-to-mining-pool-port
     description: Outbound connection to a port commonly used by crypto-mining pools.
@@ -115,6 +119,7 @@ rules:
     match:
       event: mount
       container_only: true
+      not_comm: ["runc:[2:INIT]", "runc:[1:CHILD]", runc, crun, containerd-shim]
 
   - id: ptrace-credential-theft
     description: Process inspection or cross-process memory read via ptrace/process_vm_readv.
@@ -134,6 +139,7 @@ rules:
       event: priv
       op: [setuid, setgid, capset]
       min_uid: 1000
+      not_comm: [sudo, su, passwd, pkexec, newgrp, unix_chkpwd, sshd, sshd-session]
 
   - id: bpf-syscall-activity
     description: External process invoked bpf() syscall (load/attach/detach/pin).
@@ -143,6 +149,7 @@ rules:
     match:
       event: bpf
       op: [BPF_PROG_LOAD, BPF_PROG_DETACH, BPF_LINK_DETACH, BPF_OBJ_PIN]
+      not_comm: [systemd, runc, crun, containerd, dockerd, cilium-agent, tetragon]
 
   # --- DSL v2 stateful & provenance rules ----------------------------------
 
@@ -250,3 +257,194 @@ rules:
           match:
             event: file
             file_prefix: [/tmp/, /dev/shm/, /var/tmp/]
+
+  # --- Atomic Red Team false-negative closures (existing hooks) ------------
+
+  - id: container-nsenter-host-escape
+    description: Containerized process invoked nsenter (host namespace escape).
+    severity: critical
+    mitre: T1611
+    compliance: [CIS-5.2.1, NSA-CISA-PrivExec]
+    match:
+      event: exec
+      container_only: true
+      comm: [nsenter]
+
+  - id: suid-or-cap-manipulation
+    description: Process added setuid/setgid bit or Linux capabilities to a binary.
+    severity: high
+    mitre: T1548.001
+    compliance: [CIS-5.2.5, NSA-CISA-PrivExec]
+    match:
+      event: exec
+      comm: [chmod, setcap]
+      args_contains: ["+s", "u+s", "g+s", "4755", "4750", "2755", "cap_setuid", "cap_sys_admin"]
+
+  - id: interpreter-exec-from-tmp
+    description: Shell or scripting interpreter executed a script from a temp directory.
+    severity: high
+    mitre: T1059.004
+    compliance: [CIS-5.7.3, NSA-CISA-PrivExec]
+    match:
+      event: exec
+      comm: [sh, bash, dash, zsh, ash, python, python3, perl, ruby]
+      args_contains: ["/tmp/", "/dev/shm/", "/var/tmp/", "/run/shm/"]
+      not_parent_comm: [dpkg, apt, apt-get]
+
+  - id: shared-lib-loaded-from-tmp
+    description: Process opened a shared library (.so) from a temp directory (possible LD_PRELOAD hijack).
+    severity: high
+    mitre: T1574.006
+    compliance: [PCI-DSS-11.5, SOC2-CC7.2]
+    match:
+      event: file
+      file_prefix: [/tmp/, /dev/shm/, /var/tmp/]
+      file_contains: [".so"]
+
+  - id: subshell-port-scan
+    description: Parent process spawned child connections probing > 10 distinct destination ports within 10s.
+    severity: high
+    mitre: T1046
+    compliance: [CIS-5.3.2, NSA-CISA-Network]
+    threshold:
+      count: 10
+      gt: true
+      window: 10s
+      group_by: ppid
+      distinct: dst_port
+      match:
+        event: connect
+
+  # --- Phase 1 kernel blind-spot & CVE coverage additions ------------------
+
+  - id: io-uring-activity
+    description: Non-standard process submitted asynchronous I/O via io_uring_enter (possible EDR syscall evasion).
+    severity: high
+    mitre: T1059
+    compliance: [NSA-CISA-PrivExec, SOC2-CC7.2]
+    match:
+      event: io_uring
+      op: [enter]
+      min_to_submit: 1
+      not_comm: [systemd, systemd-journald, postgres, mysqld, redis-server]
+      not_comm_prefix: [isc-net-]
+
+  - id: container-escape-fsconfig
+    description: One process made more than 15 FSCONFIG_SET_STRING calls within 10s - the CVE-2022-0185 pattern. The kernel caps every fsconfig key and value at 255 bytes (strndup_user(..., 256) in fs/fsopen.c), so the exploit overflows the legacy option buffer with many short strings, not one oversized one. A normal mount makes a handful of calls.
+    severity: critical
+    mitre: T1068
+    compliance: [CIS-5.2.1, NSA-CISA-PrivExec]
+    threshold:
+      count: 15
+      gt: true
+      window: 10s
+      group_by: pid
+      match:
+        event: fsconfig
+        op: [FSCONFIG_SET_STRING]
+
+  - id: container-cwd-escape
+    description: Container process chdir'd through a leaked /proc/self/fd (CVE-2024-21626 Leaky Vessels).
+    severity: critical
+    mitre: T1611
+    compliance: [CIS-5.2.1, NSA-CISA-PrivExec]
+    match:
+      event: chdir
+      file_contains: [/proc/self/fd/]
+      container_only: true
+
+  - id: kernel-module-load
+    description: Process invoked init_module or finit_module to load a kernel module.
+    severity: critical
+    mitre: T1547.006
+    compliance: [CIS-5.2.5, NSA-CISA-PrivExec]
+    match:
+      event: module_load
+      not_comm: [systemd-modules-load, modprobe]
+
+  - id: mass-file-deletion
+    description: Single process unlinked > 100 files within 10s (ransomware or log wiping).
+    severity: high
+    mitre: T1070.004
+    compliance: [PCI-DSS-11.5, SOC2-CC7.2]
+    threshold:
+      count: 100
+      gt: true
+      window: 10s
+      group_by: pid
+      match:
+        event: unlink
+        not_comm: [go, compile, link, gcc, ld, cargo, rustc, dpkg, apt, apt-get, systemd-udevd]
+
+  - id: namespace-escape-attempt
+    description: Containerized process invoked setns or unshare with mount, PID, or network namespace flags.
+    severity: high
+    mitre: T1611
+    compliance: [CIS-5.2.1, NSA-CISA-PrivExec]
+    match:
+      event: namespace
+      flags_any: [CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWNET]
+      container_only: true
+      # Container runtimes legitimately create namespaces while starting a
+      # container; exclude them so normal `docker run`/`crun` does not alert.
+      # A real in-container escape runs unshare/setns from another binary.
+      not_comm_prefix: [runc, containerd, dockerd, conmon, crun, podman, kata]
+
+  # --- CALDERA adversary-emulation behavioral coverage additions -----------
+
+  - id: suid-binary-enumeration
+    description: Process searched the filesystem for SUID, SGID, or world-writable executable binaries.
+    severity: medium
+    mitre: T1548.001
+    compliance: [CIS-5.2.5, NSA-CISA-PrivExec]
+    match:
+      event: exec
+      comm: [find, sh, bash]
+      args_contains: ["-perm -4000", "-perm /4000", "-perm -u=s", "-perm -2000", "-perm -333", "-u=s"]
+
+  - id: bash-history-tamper-or-dump
+    description: Process accessed or cleared bash command history or disabled HISTFILE logging.
+    severity: high
+    mitre: T1070.003
+    compliance: [PCI-DSS-11.5, SOC2-CC7.2]
+    match:
+      event: exec
+      args_contains: [".bash_history", "unset HISTFILE"]
+
+  - id: crontab-persistence
+    description: Process inspected or added an @reboot user crontab entry (persistence).
+    severity: high
+    mitre: T1053.003
+    compliance: [PCI-DSS-11.5, SOC2-CC7.2]
+    match:
+      event: exec
+      args_contains: ["@reboot", "crontab -l"]
+      not_comm: [cron, crond]
+
+  - id: privileged-shell-spawn
+    description: Shell or interpreter launched with -p / os.execl to preserve effective privileges for SUID/capability escalation.
+    severity: high
+    mitre: T1548
+    compliance: [CIS-5.2.5, NSA-CISA-PrivExec]
+    match:
+      event: exec
+      comm: [sh, bash, dash, python3, python]
+      args_contains: ["os.execl", "os.setuid", "-pc", " -p ", "'-p'", "\"-p\""]
+
+  - id: masquerading-dot-dir-exec
+    description: Process executed from a hidden triple-dot masquerading directory (/.../).
+    severity: high
+    mitre: T1036.005
+    compliance: [NSA-CISA-PrivExec, SOC2-CC7.2]
+    match:
+      event: exec
+      file_contains: ["/.../"]
+
+  - id: private-key-discovery
+    description: Process searched filesystem for private cryptographic keys or certificates.
+    severity: medium
+    mitre: T1552.004
+    compliance: [NSA-CISA-CredAccess, SOC2-CC7.2]
+    match:
+      event: exec
+      args_contains: [".key .pgp", "*.key", "*.pem", "id_rsa"]

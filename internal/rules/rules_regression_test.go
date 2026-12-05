@@ -116,3 +116,22 @@ rules:
 		t.Fatalf("attacker poisoned sequence with far-future event and hid real sequence! hits=%+v", h)
 	}
 }
+
+// Regression: Atomic Red Team false-negative closures replay fixture.
+func TestAtomicRedTeamReplayExpectations(t *testing.T) {
+	set, err := Load(filepath.Join("..", "..", "rules", "default.yaml"))
+	if err != nil {
+		t.Fatalf("load default.yaml: %v", err)
+	}
+	rep, err := ReplayFile(set, filepath.Join("..", "..", "testdata", "atomic_replay.jsonl"))
+	if err != nil {
+		t.Fatalf("atomic replay failed: %v", err)
+	}
+	exp, err := LoadExpectation(filepath.Join("..", "..", "testdata", "atomic_expect.yaml"))
+	if err != nil {
+		t.Fatalf("load atomic_expect.yaml: %v", err)
+	}
+	if failures := VerifyExpectations(rep, exp); len(failures) > 0 {
+		t.Fatalf("atomic replay expectations failed: %v", failures)
+	}
+}

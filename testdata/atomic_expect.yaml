@@ -1,0 +1,6 @@
+expect_fired:
+  - container-nsenter-host-escape
+  - suid-or-cap-manipulation
+  - interpreter-exec-from-tmp
+  - shared-lib-loaded-from-tmp
+  - subshell-port-scan

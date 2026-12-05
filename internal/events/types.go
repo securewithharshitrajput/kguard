@@ -25,7 +25,13 @@ const (
 	KindPtrace       Kind = 8
 	KindPriv         Kind = 9
 	KindBPF          Kind = 10
-	KindTelemetryGap Kind = 11 // userspace-synthesized when ringbuf drops events
+	KindIoUring      Kind = 11
+	KindFsconfig     Kind = 12
+	KindChdir        Kind = 13
+	KindModuleLoad   Kind = 14
+	KindUnlink       Kind = 15
+	KindNamespace    Kind = 16
+	KindTelemetryGap Kind = 17 // userspace-synthesized when ringbuf drops events
 )
 
 var kindNames = map[Kind]string{
@@ -39,6 +45,12 @@ var kindNames = map[Kind]string{
 	KindPtrace:       "ptrace",
 	KindPriv:         "priv",
 	KindBPF:          "bpf",
+	KindIoUring:      "io_uring",
+	KindFsconfig:     "fsconfig",
+	KindChdir:        "chdir",
+	KindModuleLoad:   "module_load",
+	KindUnlink:       "unlink",
+	KindNamespace:    "namespace",
 	KindTelemetryGap: "telemetry_gap",
 }
 
@@ -101,7 +113,7 @@ func (k *Kind) UnmarshalJSON(data []byte) error {
 const (
 	taskCommLen    = 16
 	maxFilenameLen = 256
-	maxArgsLen     = 256
+	maxArgsLen     = 2048
 	maxTargetLen   = 128
 
 	ptraceOpPtrace  uint8 = 1
@@ -110,15 +122,26 @@ const (
 	privOpSetuid uint8 = 1
 	privOpSetgid uint8 = 2
 	privOpCapset uint8 = 3
+
+	ioUringOpSetup    uint8 = 1
+	ioUringOpEnter    uint8 = 2
+	ioUringOpRegister uint8 = 3
+
+	moduleOpInit  uint8 = 1
+	moduleOpFinit uint8 = 2
+
+	nsOpSetns   uint8 = 1
+	nsOpUnshare uint8 = 2
 )
 
-// rawEvent matches `struct event` in bpf/common.h byte for byte (720 bytes).
+// rawEvent matches `struct event` in bpf/common.h byte for byte (2512 bytes).
 // The eBPF target is little-endian on the architectures we support (x86_64, arm64).
 type rawEvent struct {
-	Kind      uint8
-	SubKind   uint8
-	_         [2]uint8
-	Pid       uint32
+	Kind        uint8
+	SubKind     uint8
+	InContainer uint8
+	_           [1]uint8
+	Pid         uint32
 	Ppid      uint32
 	Uid       uint32
 	Gid       uint32
@@ -141,7 +164,8 @@ type rawEvent struct {
 // Event is the decoded, user-friendly form passed around the pipeline.
 type Event struct {
 	Kind      Kind     `json:"Kind"`
-	SubKind   uint8    `json:"SubKind,omitempty"`
+	SubKind     uint8  `json:"SubKind,omitempty"`
+	InContainer bool   `json:"InContainer,omitempty"`
 	Op        string   `json:"Op,omitempty"`
 	Pid       uint32   `json:"Pid"`
 	Ppid      uint32   `json:"Ppid"`
@@ -171,6 +195,12 @@ type Event struct {
 	ParentComm   string   `json:"ParentComm,omitempty"`
 	Ancestry     []string `json:"Ancestry,omitempty"`
 	DroppedCount uint64   `json:"DroppedCount,omitempty"`
+
+	// Decoded semantic counters for io_uring and fsconfig.
+	ToSubmit    uint32 `json:"ToSubmit,omitempty"`
+	MinComplete uint32 `json:"MinComplete,omitempty"`
+	KeyLen      uint32 `json:"KeyLen,omitempty"`
+	ValueLen    uint32 `json:"ValueLen,omitempty"`
 }
 
 // Decode parses one ring-buffer record into an Event.
@@ -199,17 +229,28 @@ func Decode(raw []byte) (*Event, error) {
 		TargetPid: r.TargetPid,
 		TargetUid: r.TargetUid,
 		AuxID:     r.AuxID,
-		Comm:      cstr(r.Comm[:]),
-		Filename:  cstr(r.Filename[:]),
-		Target:    cstr(r.Target[:]),
+		Comm:        cstr(r.Comm[:]),
+		Filename:    cstr(r.Filename[:]),
+		Target:      cstr(r.Target[:]),
+		InContainer: r.InContainer != 0,
 	}
-	if e.Kind == KindMount {
-		// For mount, args buffer carries a single NUL-terminated fstype string.
-		if fstype := cstr(r.Args[:]); fstype != "" {
-			e.Args = []string{fstype}
+	if e.Kind == KindMount || e.Kind == KindModuleLoad {
+		// For mount / module_load, args buffer carries a single NUL-terminated string (fstype / param_values).
+		if single := cstr(r.Args[:]); single != "" {
+			e.Args = []string{single}
 		}
 	} else {
 		e.Args = splitArgs(r.Args[:])
+	}
+	switch e.Kind {
+	case KindIoUring:
+		if e.SubKind == ioUringOpEnter {
+			e.ToSubmit = r.TargetPid
+			e.MinComplete = r.TargetUid
+		}
+	case KindFsconfig:
+		e.KeyLen = r.TargetPid
+		e.ValueLen = r.TargetUid
 	}
 	if r.Saddr != 0 || r.Daddr != 0 {
 		e.SrcIP = ipv4(r.Saddr)
@@ -239,8 +280,52 @@ func resolveOp(kind Kind, subKind uint8, flags uint64) string {
 		}
 	case KindBPF:
 		return bpfCmdName(uint32(flags))
+	case KindIoUring:
+		switch subKind {
+		case ioUringOpSetup:
+			return "setup"
+		case ioUringOpEnter:
+			return "enter"
+		case ioUringOpRegister:
+			return "register"
+		}
+	case KindFsconfig:
+		return fsconfigCmdName(uint32(flags))
+	case KindModuleLoad:
+		switch subKind {
+		case moduleOpInit:
+			return "init_module"
+		case moduleOpFinit:
+			return "finit_module"
+		}
+	case KindNamespace:
+		switch subKind {
+		case nsOpSetns:
+			return "setns"
+		case nsOpUnshare:
+			return "unshare"
+		}
 	}
 	return ""
+}
+
+var fsconfigCmdNames = map[uint32]string{
+	0: "FSCONFIG_SET_FLAG",
+	1: "FSCONFIG_SET_STRING",
+	2: "FSCONFIG_SET_BINARY",
+	3: "FSCONFIG_SET_PATH",
+	4: "FSCONFIG_SET_PATH_EMPTY",
+	5: "FSCONFIG_SET_FD",
+	6: "FSCONFIG_CMD_CREATE",
+	7: "FSCONFIG_CMD_RECONFIGURE",
+	8: "FSCONFIG_CMD_CREATE_EXCL",
+}
+
+func fsconfigCmdName(cmd uint32) string {
+	if s, ok := fsconfigCmdNames[cmd]; ok {
+		return s
+	}
+	return fmt.Sprintf("FSCONFIG_CMD_%d", cmd)
 }
 
 var bpfCmdNames = map[uint32]string{

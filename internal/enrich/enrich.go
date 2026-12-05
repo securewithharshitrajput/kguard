@@ -21,6 +21,12 @@ import (
 
 const maxCacheEntries = 8192
 
+type ctrMeta struct {
+	id        string
+	namespace string
+	podName   string
+}
+
 // Enricher fills in derived fields with bounded memory caches.
 type Enricher struct {
 	tree *proctree.Tree
@@ -28,6 +34,7 @@ type Enricher struct {
 	mu         sync.Mutex
 	userByID   map[uint32]string
 	hashByPath map[string]string
+	ctrByPID   map[uint32]ctrMeta
 
 	// HashExecutables controls whether exec events get a SHA-256 of their
 	// binary. Hashing touches disk, so it can be disabled for very hot hosts.
@@ -39,6 +46,7 @@ func New(tree *proctree.Tree) *Enricher {
 		tree:            tree,
 		userByID:        make(map[uint32]string),
 		hashByPath:      make(map[string]string),
+		ctrByPID:        make(map[uint32]ctrMeta),
 		HashExecutables: true,
 	}
 }
@@ -64,7 +72,14 @@ func (en *Enricher) Apply(e *events.Event) {
 		e.Ancestry = en.tree.Ancestry(e.Pid, 8)
 	}
 	if e.ContainerID == "" && e.Pid > 0 {
-		e.ContainerID = containerID(e.Pid)
+		meta := en.resolveContainer(e.Pid, e.Ppid)
+		e.ContainerID = meta.id
+		if e.Namespace == "" {
+			e.Namespace = meta.namespace
+		}
+		if e.PodName == "" {
+			e.PodName = meta.podName
+		}
 	}
 	if e.ContainerID != "" && e.Namespace == "" && e.Pid > 0 {
 		e.Namespace, e.PodName = k8sMetaFromProc(e.Pid)
@@ -73,6 +88,43 @@ func (en *Enricher) Apply(e *events.Event) {
 	if e.Kind == events.KindExec && en.HashExecutables && e.Filename != "" && e.ExeSHA256 == "" {
 		e.ExeSHA256 = en.hashFile(e.Filename)
 	}
+
+	if e.Kind == events.KindExit && e.Pid > 0 {
+		en.mu.Lock()
+		delete(en.ctrByPID, e.Pid)
+		en.mu.Unlock()
+	}
+}
+
+// resolveContainer looks up container/K8s metadata from cache, /proc/<pid>, or
+// cached parent metadata so short-lived container binaries retain attribution
+// even if they exit before userspace drains the ring buffer.
+func (en *Enricher) resolveContainer(pid, ppid uint32) ctrMeta {
+	en.mu.Lock()
+	if m, ok := en.ctrByPID[pid]; ok {
+		en.mu.Unlock()
+		return m
+	}
+	parentMeta, hasParent := en.ctrByPID[ppid]
+	en.mu.Unlock()
+
+	var m ctrMeta
+	if cid := containerID(pid); cid != "" {
+		m.id = cid
+		m.namespace, m.podName = k8sMetaFromProc(pid)
+	} else if hasParent && parentMeta.id != "" {
+		m = parentMeta
+	}
+
+	if m.id != "" {
+		en.mu.Lock()
+		if len(en.ctrByPID) >= maxCacheEntries {
+			en.ctrByPID = make(map[uint32]ctrMeta)
+		}
+		en.ctrByPID[pid] = m
+		en.mu.Unlock()
+	}
+	return m
 }
 
 func (en *Enricher) username(uid uint32) string {

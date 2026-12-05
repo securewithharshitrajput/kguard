@@ -4,14 +4,17 @@
 
 ```
 Linux Kernel (eBPF CO-RE: bpf/kguard.bpf.c)
-  ├── tracepoints: exec, exit, openat/openat2, mount/umount2, ptrace/process_vm_readv, setuid/setgid/capset, bpf
-  ├── fentry/fexit: tcp_connect, inet_csk_accept
-  └── maps: events (ringbuf), config_map, file_prefix_map, stats_map
+  ├── tracepoints: exec, exit, openat2 (fallback), mount/umount, ptrace/process_vm_readv,
+  │                setuid/setgid/capset, bpf, io_uring_{setup,enter,register}, fsconfig,
+  │                chdir, init_module/finit_module, unlinkat, setns/unshare (all online CPUs)
+  ├── fentry/fexit/kretprobe: fexit/do_sys_openat2 (all CPUs, fault-safe), tcp_connect, inet_csk_accept
+  └── maps: events (8 MiB ringbuf), config_map, file_prefix_map, stats_map, initialized_map,
+            zero_event_map, fsconfig_scratch, scratch
         │
         ▼
 Userspace Go Pipeline (cmd/kguard/main.go)
-  ├── internal/loader        (ringbuf reader, stats_map poller, BackpressureController)
-  ├── internal/events        (720-byte rawEvent decoder + op resolver)
+  ├── internal/loader        (ringbuf reader, per-CPU tracepoint binder, stats_map poller, BackpressureController, SetInitialized)
+  ├── internal/events        (2512-byte rawEvent decoder + op resolver, 2048-byte argv)
   ├── internal/proctree      (LRU-bounded process hierarchy, default 50k entries)
   ├── internal/enrich        (UID/container/K8s/SHA-256 enrichment with bounded caches)
   ├── internal/provenance    (O(1) edgeSet + LRU causal graph, 20k nodes / 50k edges)
@@ -42,3 +45,13 @@ Those line numbers come from **Graphify's own internal `producer_suppression_exa
 Graphify flagged two `INFERRED` edges from `runCmd()` (`cmd/kguard/main.go`) to `.ExportAlert()` and `.Record()`. Direct code inspection confirms both are real call sites in `runCmd()`:
 - `prov.Record(e)` (`cmd/kguard/main.go:247`) and `observer.Record(e)` (`cmd/kguard/main.go:249`)
 - `otlpExp.ExportAlert(ctx, rule, ev, expStr)` (`cmd/kguard/main.go:297`, inside the alert dispatch goroutine closure).
+
+### G5 — 2026-12-04 Refresh: `Collector` / `Loader` Bridges & Low-Cohesion Communities
+After the cross-kernel portability fixes and AWS validation docs (`914` nodes, `2,346` edges, `63` communities, `0` new import cycles):
+- **New god-node / bridge entries:** `Collector` (`24` edges, `betweenness=0.023`) and `Loader` (`22` edges, `betweenness=0.018`) reflect `metrics.Collector` aggregating counters across the loader/rule/provenance pipeline and `internal/loader` adding `AttachKretprobe` + `fentry/do_sys_openat2` fallback + `readerMu` lifecycle synchronization.
+- **Low-cohesion communities:** `Project Docs & Changelog` (`0.045`), `Default Detection Rules` (`0.060`), `eBPF Loader & Bytecode` (`0.062`), and `Local LLM & Fleet Peer Sync` (`0.080`) cluster multi-section YAML/Markdown/Go glue across files rather than tight single-package coupling; no package import cycles were introduced.
+
+### G6 — Phase 1 Fixes Refresh: `reserve_event()` & `submit_reserved()` God Nodes (`0` Import Cycles)
+After implementing per-CPU ringbuf/string failure counters, `initialized_map` attach-order gating, `2048`-byte argv capture, and the 10 new kernel hooks (`KindIoUring`, `KindFsconfig`, `KindChdir`, `KindModuleLoad`, `KindUnlink`, `KindNamespace`) and moving `ringbuf_loss_test.go` into `internal/loader` (`package loader`):
+- **Import cycles:** **0** (resolved the prior `internal/events/ringbuf_loss_test.go <-> internal/loader/loader.go` cycle).
+- **New god nodes:** `reserve_event()` (`29` edges) and `submit_reserved()` (`26` edges) in `bpf/kguard.bpf.c` now centralize initialization gating, self-PID exclusion, `bpf_ringbuf_reserve()` failure accounting, and per-kind received counters across all 24 eBPF probes.

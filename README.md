@@ -24,7 +24,14 @@
 
 ## Status
 
-> **This is pre-release software — now proven on a real kernel.** Every
+> [!WARNING]
+> **Pre-release. Linux only. Detects but does not block by itself. If an
+> attacker controls the kernel, kguard cannot win. `io_uring` operations are
+> detected at the syscall level but the specific file/network target inside the
+> SQE may be invisible. `userfaultfd`, `kexec_load`, and `keyctl` are NOT
+> hooked. No external security audit.**
+
+> **Proven on live kernels (`7.3.4` Fedora, `6.8.0-1008-aws` & `7.0.0-1018-aws` Ubuntu 24.04) and live Kubernetes (`kind`).** Every
 > code-level claim builds and passes tests from a clean checkout
 > (`make build && make test`, no root). On **2026-12-03** the privileged suite
 > ran as root on kernel `7.3.4`: **all 14 eBPF programs attached**, the on-host
@@ -41,9 +48,18 @@
 > eBPF attached** — live `/metrics` and 5× pod-kill chaos. Evidence:
 > **[docs/evidence/live-k8s-2026-12-03.md](docs/evidence/live-k8s-2026-12-03.md)**.
 >
+> **Independent AWS kernel validation (Ubuntu 24.04 / kernel `6.8.0-1008-aws` & `7.0.0-1018-aws`):**
+> Proven on a second independent distro/kernel (`t3.micro`): all 14 BPF programs
+> loaded, **10/10** host matrix PASS, **17/20** live Atomic Red Team techniques
+> fired, **60-minute** mixed real-workload test completed (1 `run-parts` FP
+> fixed & re-verified `0`), clone-to-first-alert **`96s`**, and **0 CRITICAL**
+> CVEs in multi-arch `amd64`+`arm64` Trivy scan — see
+> **[docs/evidence/real-kernel-aws-2026-12-04.md](docs/evidence/real-kernel-aws-2026-12-04.md)**
+> and **[docs/KERNEL_COVERAGE.md](docs/KERNEL_COVERAGE.md)**.
+>
 > **Every technical claim is now proven on real infrastructure.** What remains
-> is non-code: an external security audit, a commercial license model, and a
-> design partner. See **[docs/SELL_READINESS.md](docs/SELL_READINESS.md)** for
+> is GHCR release tag push + non-code gates (external security audit, commercial
+> license model, design partner). See **[docs/SELL_READINESS.md](docs/SELL_READINESS.md)** for
 > the full matrix and **[docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)** for the
 > trust boundary.
 >
@@ -61,8 +77,8 @@ kguard sits inside the **Linux kernel** via [eBPF](https://ebpf.io/) CO-RE (Comp
 
 ## Highlights
 
-- **Full kernel syscall coverage:** `sched_process_exec`, `sched_process_exit`, `tcp_connect`, `inet_csk_accept`, `openat`/`openat2` (with in-kernel prefix filtering), `mount`/`umount2`, `ptrace`/`process_vm_readv`, `setuid`/`setgid`/`capset`, and `bpf()` *(eBPF CO-RE C compiled via `clang`/`bpf2go`; **all 14 programs verified attached live on kernel 7.3.4, 2026-12-03** — see evidence)*.
-- **Explicit loss accounting & backpressure:** Never fails silently — tracks per-CPU ring-buffer drops in `stats_map`, emits `telemetry_gap` alerts, exposes `kguard_events_dropped_total`, and escalates in-kernel `filter_level` under pressure *(**proven live**: 534 real drops produced a `telemetry-gap` alert and escalated `filter_level=1` on a real kernel; also verified via 12-CPU simulation and `BackpressureController`)*.
+- **Full kernel syscall coverage:** `sched_process_exec` (2048-byte argv), `sched_process_exit`, `tcp_connect`, `inet_csk_accept`, `openat`/`openat2` (`fexit/do_sys_openat2` across all CPUs), `mount`/`umount`, `ptrace`/`process_vm_readv`, `setuid`/`setgid`/`capset`, `bpf()`, `io_uring_{setup,enter,register}`, `fsconfig`, `chdir`, `init_module`/`finit_module`, `unlinkat`, and `setns`/`unshare` *(24 eBPF CO-RE programs with per-CPU tracepoint attachment across all online CPUs; see [docs/KERNEL_COVERAGE.md](docs/KERNEL_COVERAGE.md) for audited gaps)*.
+- **Explicit loss accounting & backpressure:** Never fails silently — tracks per-CPU ring-buffer drops, `bpf_ringbuf_reserve()` NULL failures (`kguard_ringbuf_reserve_failures_total`), and `bpf_probe_read_user_str()` negative failures (`kguard_string_read_failures_total`) in `stats_map`, gates pre-ready startup via `initialized_map` (`ALL_HOOKS_READY`), emits `telemetry_gap` alerts, and escalates in-kernel `filter_level` under pressure.
 - **Rule DSL v2 + validator + replay harness:** Supports negation (`not_*`, `not_dst_cidr`), stateful sequences (`A -> B within 30s`), sliding-window thresholds (`distinct dst_port > 10 within 10s`), causal graph patterns, `kguard rules validate` scoping checks, and `kguard rules test --replay` *(proven via 60s native Go fuzzing, adversarial ordering/clock-skew tests, and replay fixtures)*.
 - **Causal provenance graph & blast radius:** Models `process`, `file`, `network_endpoint`, `container`, and `user` nodes to detect multi-hop attack chains and answer `kguard trace --pid <pid>` *(proven via near-miss, reparenting, 200k-event O(1) LRU, and 8-producer `-race` tests)*.
 - **Explainable alerts & optional local LLM triage:** Structured "Why did this fire?" console + `kguard triage` / `kguard rules generate` via local Ollama *(verified live against `ollama serve` + `llama3.2:1b` and via deterministic offline fallback)*.

@@ -42,13 +42,15 @@ type Collector struct {
 	alertsByRuleSev map[alertKey]uint64
 	recentAlerts    []AlertRecord
 
-	rulesEvaluated   atomic.Uint64
-	proctreeEntries  atomic.Int64
-	proctreeEvicted  atomic.Uint64
-	provenanceNodes  atomic.Int64
-	provenanceEdges  atomic.Int64
-	ringbufUtilMilli atomic.Int64 // utilization ratio * 1000
-	filterLevel      atomic.Uint32
+	rulesEvaluated         atomic.Uint64
+	proctreeEntries        atomic.Int64
+	proctreeEvicted        atomic.Uint64
+	provenanceNodes        atomic.Int64
+	provenanceEdges        atomic.Int64
+	ringbufUtilMilli       atomic.Int64 // utilization ratio * 1000
+	filterLevel            atomic.Uint32
+	ringbufReserveFailures atomic.Uint64
+	stringReadFailures     atomic.Uint64
 
 	extraHandlersMu sync.RWMutex
 	extraHandlers   map[string]http.HandlerFunc
@@ -135,6 +137,20 @@ func (c *Collector) SetProvenanceStats(nodes, edges int) {
 // SetFilterLevel updates the active in-kernel backpressure filter level gauge.
 func (c *Collector) SetFilterLevel(level uint32) {
 	c.filterLevel.Store(level)
+}
+
+// AddRingbufReserveFailures increments kguard_ringbuf_reserve_failures_total by n.
+func (c *Collector) AddRingbufReserveFailures(n uint64) {
+	if n > 0 {
+		c.ringbufReserveFailures.Add(n)
+	}
+}
+
+// AddStringReadFailures increments kguard_string_read_failures_total by n.
+func (c *Collector) AddStringReadFailures(n uint64) {
+	if n > 0 {
+		c.stringReadFailures.Add(n)
+	}
 }
 
 // Handler returns an http.Handler serving /metrics, /healthz, /readyz, /api/v1/alerts, and /.
@@ -258,6 +274,14 @@ func (c *Collector) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(&sb, "# HELP kguard_filter_level Current in-kernel backpressure filter level (0=normal,1=prefix,2=critical).\n")
 	fmt.Fprintf(&sb, "# TYPE kguard_filter_level gauge\n")
 	fmt.Fprintf(&sb, "kguard_filter_level %d\n", c.filterLevel.Load())
+
+	fmt.Fprintf(&sb, "# HELP kguard_ringbuf_reserve_failures_total Total eBPF bpf_ringbuf_reserve NULL failures.\n")
+	fmt.Fprintf(&sb, "# TYPE kguard_ringbuf_reserve_failures_total counter\n")
+	fmt.Fprintf(&sb, "kguard_ringbuf_reserve_failures_total %d\n", c.ringbufReserveFailures.Load())
+
+	fmt.Fprintf(&sb, "# HELP kguard_string_read_failures_total Total eBPF bpf_probe_read_user_str negative failures.\n")
+	fmt.Fprintf(&sb, "# TYPE kguard_string_read_failures_total counter\n")
+	fmt.Fprintf(&sb, "kguard_string_read_failures_total %d\n", c.stringReadFailures.Load())
 
 	var ru syscall.Rusage
 	var cpuSec float64

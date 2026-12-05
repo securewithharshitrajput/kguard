@@ -1,4 +1,4 @@
-package events_test
+package loader
 
 import (
 	"fmt"
@@ -12,15 +12,16 @@ import (
 	"testing"
 
 	"github.com/harry/kguard/internal/events"
-	"github.com/harry/kguard/internal/loader"
 	"github.com/harry/kguard/internal/metrics"
 )
 
 // cpuStats models one CPU's slot in BPF_MAP_TYPE_PERCPU_ARRAY stats_map.
 type cpuStats struct {
-	received [12]uint64
-	dropped  uint64
-	filtered uint64
+	received               [20]uint64
+	dropped                uint64
+	filtered               uint64
+	ringbufReserveFailures uint64
+	stringReadFailures     uint64
 }
 
 // simRingbuf models the kernel eBPF ring buffer + per-CPU stats_map + filter_level
@@ -58,6 +59,7 @@ func (s *simRingbuf) emit(cpu int, kind events.Kind, criticalFile bool) {
 	s.mu.Lock()
 	if len(s.buf) >= s.cap {
 		st.dropped++
+		st.ringbufReserveFailures++
 	} else {
 		s.buf = append(s.buf, kind)
 	}
@@ -75,13 +77,15 @@ func (s *simRingbuf) drain(n int) []events.Kind {
 	return out
 }
 
-func (s *simRingbuf) stats() loader.Stats {
-	out := loader.Stats{ReceivedByKind: make(map[events.Kind]uint64)}
+func (s *simRingbuf) stats() Stats {
+	out := Stats{ReceivedByKind: make(map[events.Kind]uint64)}
 	for i := range s.perCPU {
 		c := &s.perCPU[i]
 		out.Dropped += c.dropped
 		out.Filtered += c.filtered
-		for k := 1; k < 12; k++ {
+		out.RingbufReserveFailures += c.ringbufReserveFailures
+		out.StringReadFailures += c.stringReadFailures
+		for k := 1; k < 20; k++ {
 			if c.received[k] > 0 {
 				out.ReceivedByKind[events.Kind(k)] += c.received[k]
 				out.TotalReceived += c.received[k]
@@ -101,7 +105,7 @@ func TestRingbufSaturationAndMultiCPUAccounting(t *testing.T) {
 		t.Run(fmt.Sprintf("events_%d", loadTotal), func(t *testing.T) {
 			rb := newSimRingbuf(numCPUs, 256) // intentionally small ringbuf to force saturation
 			met := metrics.New()
-			bp := loader.NewBackpressureController(0.01)
+			bp := NewBackpressureController(0.01)
 
 			var handled atomic.Uint64
 			var wg sync.WaitGroup
@@ -175,7 +179,7 @@ func TestRingbufSaturationAndMultiCPUAccounting(t *testing.T) {
 
 func TestAdaptiveFilterLevelEscalationAndRecovery(t *testing.T) {
 	rb := newSimRingbuf(4, 4) // tiny buffer
-	bp := loader.NewBackpressureController(0.01)
+	bp := NewBackpressureController(0.01)
 
 	// Phase 1: saturate ringbuf -> level escalates 0 -> 1 -> 2
 	for i := 0; i < 20; i++ {

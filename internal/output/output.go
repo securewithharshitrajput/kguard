@@ -286,6 +286,24 @@ func formatEvent(e *events.Event) string {
 	case events.KindBPF:
 		return fmt.Sprintf("%sBPF%s   pid=%d comm=%s op=%s obj=%s id=%d",
 			colYellow, colReset, e.Pid, e.Comm, e.Op, e.Filename, e.AuxID)
+	case events.KindIoUring:
+		return fmt.Sprintf("%sURING%s pid=%d comm=%s op=%s fd=%d to_submit=%d",
+			colYellow, colReset, e.Pid, e.Comm, e.Op, e.AuxID, e.ToSubmit)
+	case events.KindFsconfig:
+		return fmt.Sprintf("%sFSCFG%s pid=%d comm=%s op=%s key=%s key_len=%d val_len=%d",
+			colYellow, colReset, e.Pid, e.Comm, e.Op, e.Filename, e.KeyLen, e.ValueLen)
+	case events.KindChdir:
+		return fmt.Sprintf("%sCHDIR%s pid=%d comm=%s path=%s",
+			colGray, colReset, e.Pid, e.Comm, e.Filename)
+	case events.KindModuleLoad:
+		return fmt.Sprintf("%sKMOD%s  pid=%d comm=%s op=%s mod=%s fd=%d",
+			colYellow, colReset, e.Pid, e.Comm, e.Op, e.Filename, e.AuxID)
+	case events.KindUnlink:
+		return fmt.Sprintf("%sUNLK%s  pid=%d comm=%s path=%s",
+			colGray, colReset, e.Pid, e.Comm, e.Filename)
+	case events.KindNamespace:
+		return fmt.Sprintf("%sNS%s    pid=%d comm=%s op=%s flags=0x%x",
+			colYellow, colReset, e.Pid, e.Comm, e.Op, e.Flags)
 	case events.KindTelemetryGap:
 		return fmt.Sprintf("%sGAP%s   dropped=%d events",
 			colRed, colReset, e.DroppedCount)

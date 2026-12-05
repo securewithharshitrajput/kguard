@@ -48,6 +48,35 @@ To close the remaining live-cluster row on a container-capable host:
 sudo systemctl start docker && KGUARD_E2E_KIND=1 ./test/e2e/kind_live.sh
 ```
 
+## Observed Measurements — AWS EC2 `t3.micro` (`6.8.0-1008-aws`, 2026-12-04)
+
+Measured on an independent AWS EC2 `t3.micro` (`Intel(R) Xeon(R) Platinum 8259CL @ 2.50GHz`, 2 vCPU threads, `914 MiB` RAM + `1024 MiB` swapfile, Ubuntu 24.04, kernel `6.8.0-1008-aws`).
+
+### Live Kernel `kguard` Sensor (`pidstat` + `ps` + `/metrics`)
+
+| Profile | Actual Rate (eps) | Mode | Received | Dropped | Filtered (est.) | CPU% (`pidstat`) | RSS (`KiB`) |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| Startup | — | `--open-all` | — | — | — | — | `22,304` (`21.8 MiB`) |
+| Idle (5s) | ~116 | `--open-all` | `581` | `0` | `0` | `1.20%` | `18,152` (`17.7 MiB`) |
+| Light (5s) | `1,275` | `--open-all` | `3,147` | `0` | `0` | `21.40%` | `20,288` (`19.8 MiB`) |
+| 10k eps (5s) | `10,003` | `--open-all` | `10,778` | `26,599` | backpressure | `89.80%` | `21,164` (`20.7 MiB`) |
+| 50k eps (5s) | `50,002` | `--open-all` | `7,908` | `123,188` | backpressure | `72.00%` (`102%` peak) | `21,284` (`20.8 MiB`) |
+| 50k eps (5s) | `50,002` | **Default (in-kernel filter)** | `24` | `0` | `250,000` | **`0.00%`** | `30,268` (`29.6 MiB`) |
+| 60-min mixed load | ~26 handled avg | Default (in-kernel filter) | `94,430` | `983,529` (`ab` bursts) | — | `6.18%` avg (`222.3s / 3600s`) | `129,440` (`126.4 MiB`, LRU-capped) |
+
+**Real 1-vCPU ceiling finding:** While the Go in-process pipeline microbenchmark runs at **`~172,592 eps`** (`5794 ns/op`, `226 B/op`, `14 allocs/op` on `t3.micro`; `~328k eps` on 12-core Ryzen), live end-to-end kernel ingestion with `--open-all` (including ringbuf reads, `/proc` enrichment, and provenance graph updates per event) drops `>5%` above **~2,000–3,000 raw eps** on a burstable `t3.micro`. Under default in-kernel prefix filtering, `kguard` absorbs **50,000 `openat`/s** of non-matching file activity at **`0.00%` userspace CPU and `0` drops**.
+
+- **Clone-to-first-alert (`t3.micro`):** `git clone` (`1s`) + `make build` (`5s`) + `make test` (`85s`) + `real_kernel_attack_matrix.sh` (`5s`) = **`96s`** (well under `< 5 min`).
+- **Falco / Tetragon comparison on `t3.micro`:** Not co-deployed on the `914 MiB` `t3.micro` alongside Docker + PostgreSQL + Nginx to avoid OOM skew; reproduce side-by-side on a `t3.medium` (4 GiB) using `docs/BENCHMARKS.md` methodology.
+
+## Round 5 Reliability, Coverage & CALDERA Measurements (`7.0.0-1018-aws`, `t3.micro`, 2026-12-05)
+
+- **Intermittent event loss test (1000× `cat /etc/shadow`):** `exec_cat = 1000`, `file_shadow = 1000`, `read-etc-shadow = 1000` (**0% loss**), `kguard_ringbuf_reserve_failures_total = 0`, `kguard_string_read_failures_total = 0`.
+  - Root causes fixed: `fentry/do_sys_openat2` -> `fexit/do_sys_openat2` (eliminated ~1/exec unfaulted `.rodata` string read failure), `8 MiB` default ring buffer (up from `512 KiB` after 2 KiB argv expansion), `initialized_map` startup gate (`ALL_HOOKS_READY`), and per-CPU `perf_event_open` attachment across all online CPUs in `internal/loader/tracepoint_allcpus.go`.
+- **CALDERA 5.4.0 + Sandcat live detection (`Discovery` + `Privilege Escalation`):** **8/12** executed Linux techniques fired alert rules (**66.7%** overall; **8/8 = 100%** of executed PrivEsc/Post-Ex techniques: `T1548`, `T1574.010`, `T1082`, `T1046`, `T1036.005`, `T1070.003`, `T1552.004`, `T1552.003`; 4 benign Discovery commands `T1033`/`T1087.001`/`T1069.001`/`T1018` captured in `exec`/`file` telemetry without false-positive alerting).
+- **60-minute load-spike stability (`01:01:53` continuous uptime on `t3.micro`):** `18,126` events received (`exec=4,104`, `exit=5,000`, `file=3,177`, `unlink=3,142`, `priv=733`, `mount=679`, `fsconfig=330`, `chdir=273`, `namespace=242`, `umount=238`, `bpf=150`, `connect=53`, `accept=5`), **`0` dropped**, **`0` ringbuf reserve failures**, **`0` string read failures**, **`0` workload false positives** across 10× `stress-ng --cpu 2 --vm 1 --vm-bytes 400M --timeout 60s` + 20×50 `/bin/true` + `logrotate -f` + `apt-get update` + `systemctl restart cron rsyslog` + `docker run/exec`, **`16.25s` total CPU (`0.44%` avg)**, **`57.5 MiB` RSS**.
+- **Local microbenchmark (`make bench`, Linux `7.3.6`, Ryzen 5 5600H):** `BenchmarkRuleEngineAndProvenance-12` = `225,704` ops, `5301 ns/op` (`~188k eps`), `217 B/op`, `14 allocs/op`; `TestHighLoad50kEventsMemoryBounded` = `65.18 MiB` heap.
+
 ## Observed Measurements (Linux 7.3.4, AMD Ryzen 5 5600H, 12 CPUs)
 
 - **Time-to-first-alert (`scripts/demo-kind.sh` / `kind`):** **BLOCKED** on this laptop (`helm`, `kubectl`, `kind`, and `docker` not installed; `podman` unprivileged `/run/user/1000` read-only in sandbox). Script is implemented and syntax-verified (`bash -n`).

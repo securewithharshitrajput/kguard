@@ -18,7 +18,7 @@ Measured on Linux (`7.3.4-200.fc44.x86_64`), AMD Ryzen 5 5600H (12 logical CPUs)
 | 50,000 events/sec | 0.500 | 63.54% | 5.29% | 25,000 | 0 | 0 | 25,000 | 56.13 |
 | 100,000 events/sec | 0.500 | 66.69% | 5.56% | 50,000 | 0 | 0 | 50,000 | 71.54 |
 
-*Note on environment:* These pipeline measurements drive the Go userspace pipeline (`proctree` + `provenance` + `rules.Engine` + `BackpressureController`) directly in-process because unprivileged user mode (`uid=1000`) lacks `CAP_BPF` for live kernel ringbuf attachment. Ring-buffer saturation accounting across 12 concurrent CPU producers (`events_10000`, `events_50000`, `events_100000`) is verified separately in `TestRingbufSaturationAndMultiCPUAccounting` (`internal/events/ringbuf_loss_test.go`), confirming `received - dropped == handled` with zero silent loss.
+*Note on environment:* These pipeline measurements drive the Go userspace pipeline (`proctree` + `provenance` + `rules.Engine` + `BackpressureController`) directly in-process because unprivileged user mode (`uid=1000`) lacks `CAP_BPF` for live kernel ringbuf attachment. Ring-buffer saturation accounting across 12 concurrent CPU producers (`events_10000`, `events_50000`, `events_100000`) is verified separately in `TestRingbufSaturationAndMultiCPUAccounting` (`internal/loader/ringbuf_loss_test.go`), confirming `received - dropped == handled` with zero silent loss.
 
 ## Bounded Memory Under 100k Sustained Events
 

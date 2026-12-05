@@ -21,7 +21,10 @@ char LICENSE[] SEC("license") = "GPL";
 // Ring buffer: 512 KiB channel from kernel to user space.
 struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
-    __uint(max_entries, 512 * 1024);
+    /* 8 MiB = ~3,300 records of 2,512 bytes. 512 KiB held only ~208 after argv
+     * grew to 2 KiB and lost 637 events in a 1,000-exec burst on t3.micro.
+     * Override with KGUARD_RINGBUF_SIZE. */
+    __uint(max_entries, 8 * 1024 * 1024);
 } events SEC(".maps");
 
 // Scratch per-CPU buffer so we don't blow the 512-byte BPF stack with struct event.
@@ -31,6 +34,35 @@ struct {
     __type(key, __u32);
     __type(value, struct event);
 } scratch SEC(".maps");
+
+// Read-only all-zero template used to zero-initialize reserved ringbuf records in one helper call.
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct event);
+} zero_event_map SEC(".maps");
+
+#define FSCONFIG_SCRATCH_LEN 4098
+struct fsconfig_buf {
+    char buf[FSCONFIG_SCRATCH_LEN];
+};
+
+// Scratch per-CPU buffer for measuring oversized fsconfig strings (up to 4096+ bytes).
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct fsconfig_buf);
+} fsconfig_scratch SEC(".maps");
+
+// Initialization gate: stays 0 until userspace attaches all hooks and starts the ringbuf consumer.
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u32);
+} initialized_map SEC(".maps");
 
 // Runtime configuration updated from Go userspace (self-PID exclusion, backpressure).
 struct {
@@ -77,16 +109,44 @@ static __always_inline bool is_self_pid(void)
     return pid == cfg->self_pid;
 }
 
-static __always_inline struct event *new_event(__u8 kind)
+static __always_inline bool is_initialized(void)
 {
+    __u32 zero = 0;
+    __u32 *val = bpf_map_lookup_elem(&initialized_map, &zero);
+    return val && *val != 0;
+}
+
+static __always_inline void count_string_read_failure(void)
+{
+    struct kguard_stats *st = get_stats();
+    if (st)
+        __sync_fetch_and_add(&st->string_read_failures, 1);
+}
+
+static __always_inline struct event *reserve_event(__u8 kind)
+{
+    if (!is_initialized())
+        return 0;
     if (is_self_pid())
         return 0;
 
-    __u32 zero = 0;
-    struct event *e = bpf_map_lookup_elem(&scratch, &zero);
-    if (!e)
+    struct event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+    if (!e) {
+        struct kguard_stats *st = get_stats();
+        if (st) {
+            if (kind < MAX_EVENT_KINDS)
+                st->received[kind]++;
+            __sync_fetch_and_add(&st->ringbuf_reserve_failures, 1);
+            st->dropped++;
+        }
         return 0;
-    __builtin_memset(e, 0, sizeof(*e));
+    }
+
+    __u32 zero = 0;
+    struct event *z = bpf_map_lookup_elem(&zero_event_map, &zero);
+    if (z)
+        bpf_probe_read_kernel(e, sizeof(*e), z);
+
     e->kind = kind;
     e->ts_ns = bpf_ktime_get_ns();
 
@@ -101,19 +161,28 @@ static __always_inline struct event *new_event(__u8 kind)
     e->ppid = BPF_CORE_READ(task, real_parent, tgid);
 
     bpf_get_current_comm(&e->comm, sizeof(e->comm));
+
+    // In-kernel container attribution: a task whose mount namespace differs
+    // from PID 1's AND is in a nested PID namespace (level > 0) is inside a
+    // container. Requiring pid_ns level > 0 prevents systemd host services that
+    // use PrivateTmp/ProtectSystem (e.g. fwupdmgr) from being misclassified as
+    // containers while still catching short-lived container tasks.
+    struct kguard_config *cfg2 = get_config();
+    if (cfg2 && cfg2->host_mnt_ns_inum != 0) {
+        unsigned int mnt_inum = BPF_CORE_READ(task, nsproxy, mnt_ns, ns.inum);
+        unsigned int pid_lvl  = BPF_CORE_READ(task, nsproxy, pid_ns_for_children, level);
+        if (mnt_inum != 0 && mnt_inum != cfg2->host_mnt_ns_inum && pid_lvl > 0)
+            e->in_container = 1;
+    }
     return e;
 }
 
-static __always_inline void submit(struct event *e)
+static __always_inline void submit_reserved(struct event *e)
 {
-    long ret = bpf_ringbuf_output(&events, e, sizeof(*e), 0);
     struct kguard_stats *st = get_stats();
-    if (st) {
-        if (e->kind < MAX_EVENT_KINDS)
-            st->received[e->kind]++;
-        if (ret < 0)
-            st->dropped++;
-    }
+    if (st && e->kind < MAX_EVENT_KINDS)
+        st->received[e->kind]++;
+    bpf_ringbuf_submit(e, 0);
 }
 
 static __always_inline void count_filtered(void)
@@ -161,6 +230,13 @@ static __always_inline bool is_critical_path(const char *p)
     if (p[0] == '/' && p[1] == 'r' && p[2] == 'o' && p[3] == 'o' && p[4] == 't' &&
         p[5] == '/' && p[6] == '.' && p[7] == 's' && p[8] == 's' && p[9] == 'h')
         return true;
+    #pragma unroll
+    for (int i = 0; i < 40; i++) {
+        if (p[i] == 0)
+            break;
+        if (p[i] == '/' && p[i + 1] == '.' && p[i + 2] == 's' && p[i + 3] == 's' && p[i + 4] == 'h')
+            return true;
+    }
     return false;
 }
 
@@ -197,7 +273,7 @@ static __always_inline bool should_emit_file(const char *path)
 SEC("tracepoint/sched/sched_process_exec")
 int handle_exec(struct trace_event_raw_sched_process_exec *ctx)
 {
-    struct event *e = new_event(EVENT_EXEC);
+    struct event *e = reserve_event(EVENT_EXEC);
     if (!e)
         return 0;
 
@@ -208,13 +284,18 @@ int handle_exec(struct trace_event_raw_sched_process_exec *ctx)
     struct task_struct *task = (struct task_struct *)bpf_get_current_task();
     unsigned long arg_start = BPF_CORE_READ(task, mm, arg_start);
     unsigned long arg_end = BPF_CORE_READ(task, mm, arg_end);
-    unsigned long len = arg_end - arg_start;
-    if (len > sizeof(e->args) - 1)
-        len = sizeof(e->args) - 1;
-    if (len > 0)
-        bpf_probe_read_user(&e->args, len, (void *)arg_start);
+    if (arg_start && arg_end > arg_start) {
+        unsigned long len = arg_end - arg_start;
+        if (len > sizeof(e->args) - 1)
+            len = sizeof(e->args) - 1;
+        len &= (MAX_ARGS_LEN - 1);
+        if (len > 0) {
+            if (bpf_probe_read_user(&e->args, len, (void *)arg_start) < 0)
+                count_string_read_failure();
+        }
+    }
 
-    submit(e);
+    submit_reserved(e);
     return 0;
 }
 
@@ -222,11 +303,14 @@ int handle_exec(struct trace_event_raw_sched_process_exec *ctx)
 SEC("tracepoint/sched/sched_process_exit")
 int handle_exit(struct trace_event_raw_sched_process_template *ctx)
 {
+    if (!is_initialized())
+        return 0;
+
     __u64 pid_tgid = bpf_get_current_pid_tgid();
     if ((pid_tgid >> 32) != (__u32)pid_tgid)
         return 0;
 
-    struct event *e = new_event(EVENT_EXIT);
+    struct event *e = reserve_event(EVENT_EXIT);
     if (!e)
         return 0;
 
@@ -234,7 +318,7 @@ int handle_exit(struct trace_event_raw_sched_process_template *ctx)
     int code = BPF_CORE_READ(task, exit_code);
     e->exit_code = (code >> 8) & 0xff;
 
-    submit(e);
+    submit_reserved(e);
     return 0;
 }
 
@@ -242,11 +326,14 @@ int handle_exit(struct trace_event_raw_sched_process_template *ctx)
 SEC("fentry/tcp_connect")
 int BPF_PROG(handle_connect, struct sock *sk)
 {
+    if (!is_initialized())
+        return 0;
+
     __u16 family = BPF_CORE_READ(sk, __sk_common.skc_family);
     if (family != AF_INET)
         return 0;
 
-    struct event *e = new_event(EVENT_CONNECT);
+    struct event *e = reserve_event(EVENT_CONNECT);
     if (!e)
         return 0;
 
@@ -255,21 +342,21 @@ int BPF_PROG(handle_connect, struct sock *sk)
     e->sport = BPF_CORE_READ(sk, __sk_common.skc_num);
     e->dport = bpf_ntohs(BPF_CORE_READ(sk, __sk_common.skc_dport));
 
-    submit(e);
+    submit_reserved(e);
     return 0;
 }
 
 // --- Inbound accepted connection ------------------------------------------
-/* inet_csk_accept's signature changed in Linux 6.12 to
- * (struct sock *sk, struct proto_accept_arg *arg); kernels 4.11-6.11 used
- * (sk, int flags, int *err, bool kern). The fexit return value is the only
- * field we use, so we declare the modern 2-arg form and keep `arg` untyped
- * (void *) to avoid depending on struct proto_accept_arg in vmlinux.h. `ret`
- * must sit at the kernel's real arg count or the verifier rejects the program
- * ("doesn't have 4-th argument"); see docs/TESTING.md real-kernel log. */
-SEC("fexit/inet_csk_accept")
-int BPF_PROG(handle_accept, struct sock *sk, void *arg, struct sock *ret)
+/* inet_csk_accept's signature changed in Linux 6.12 from
+ * (sk, int flags, int *err, bool kern) to (struct sock *sk, struct proto_accept_arg *arg).
+ * Using fexit with a mismatched arg count either fails the verifier or silently
+ * reads the 3rd arg (`int *err`) instead of the return value on kernels < 6.12
+ * (confirmed on Ubuntu 6.8.0-1008-aws). kretprobe reads PT_REGS_RC regardless of
+ * argument count, making it portable across Linux 5.8 through 7.3+. */
+static __always_inline int emit_accept(struct sock *ret)
 {
+    if (!is_initialized())
+        return 0;
     if (!ret)
         return 0;
 
@@ -277,7 +364,7 @@ int BPF_PROG(handle_accept, struct sock *sk, void *arg, struct sock *ret)
     if (family != AF_INET)
         return 0;
 
-    struct event *e = new_event(EVENT_ACCEPT);
+    struct event *e = reserve_event(EVENT_ACCEPT);
     if (!e)
         return 0;
 
@@ -286,41 +373,83 @@ int BPF_PROG(handle_accept, struct sock *sk, void *arg, struct sock *ret)
     e->sport = BPF_CORE_READ(ret, __sk_common.skc_num);
     e->dport = bpf_ntohs(BPF_CORE_READ(ret, __sk_common.skc_dport));
 
-    submit(e);
+    submit_reserved(e);
     return 0;
 }
+
+SEC("kretprobe/inet_csk_accept")
+#ifdef __TARGET_ARCH_arm64
+int handle_accept(void *ctx)
+{
+    // Avoid depending on arm64 struct user_pt_regs in an x86-generated vmlinux.h;
+    // x0 (return value) is always the first 64-bit word of pt_regs / user_pt_regs.
+    struct kguard_arm64_regs { __u64 regs[31]; };
+    struct sock *ret = (struct sock *)((const struct kguard_arm64_regs *)ctx)->regs[0];
+    return emit_accept(ret);
+}
+#else
+int BPF_KRETPROBE(handle_accept, struct sock *ret)
+{
+    return emit_accept(ret);
+}
+#endif
 
 // --- File open (openat / openat2) -----------------------------------------
 static __always_inline int emit_open(const char *user_filename, __u64 flags, __u32 mode)
 {
-    struct event *e = new_event(EVENT_FILE);
-    if (!e)
+    if (!is_initialized())
+        return 0;
+    if (is_self_pid())
         return 0;
 
-    long n = bpf_probe_read_user_str(&e->filename, sizeof(e->filename), user_filename);
+    __u32 zero = 0;
+    struct event *tmp = bpf_map_lookup_elem(&scratch, &zero);
+    if (!tmp)
+        return 0;
+
+    long n = bpf_probe_read_user_str(&tmp->filename, sizeof(tmp->filename), user_filename);
+    if (n < 0) {
+        count_string_read_failure();
+        return 0;
+    }
     if (n <= 1)
         return 0;
 
-    if (!should_emit_file(e->filename)) {
+    if (!should_emit_file(tmp->filename)) {
         count_filtered();
         return 0;
     }
 
+    struct event *e = reserve_event(EVENT_FILE);
+    if (!e)
+        return 0;
+
+    bpf_probe_read_kernel_str(&e->filename, sizeof(e->filename), tmp->filename);
     e->flags = flags;
     e->aux_id = mode;
-    submit(e);
+    submit_reserved(e);
     return 0;
 }
 
-SEC("tracepoint/syscalls/sys_enter_openat")
-int handle_openat(struct trace_event_raw_sys_enter *ctx)
+/* On Linux 7.0+, sys_enter_openat with __data_loc __filename_val only fires on
+ * CPU 0 under single-CPU tracepoint perf_event_open, missing ~60-70% of opens on
+ * multi-CPU hosts (confirmed on 7.0.0-1018-aws). Hooking do_sys_openat2 runs
+ * across all CPUs and covers open, openat, and openat2 uniformly.
+ *
+ * fexit, not fentry: at entry the user page holding the path may not be
+ * faulted in yet (e.g. ld.so's first open of a .rodata string in every new
+ * process), and BPF cannot take page faults, so bpf_probe_read_user_str fails.
+ * That was ~1 string_read_failure per exec on t3.micro. By exit the kernel's
+ * getname() has copied the string, so the page is present. */
+SEC("fexit/do_sys_openat2")
+int BPF_PROG(handle_openat, int dfd, const char *filename, struct open_how *how, long ret)
 {
-    const char *filename = (const char *)ctx->args[1];
-    __u64 flags = (__u64)ctx->args[2];
-    __u32 mode = (__u32)ctx->args[3];
+    __u64 flags = how ? BPF_CORE_READ(how, flags) : 0;
+    __u32 mode  = how ? (__u32)BPF_CORE_READ(how, mode) : 0;
     return emit_open(filename, flags, mode);
 }
 
+// Fallback for kernels where do_sys_openat2 fentry is unavailable/inlined.
 SEC("tracepoint/syscalls/sys_enter_openat2")
 int handle_openat2(struct trace_event_raw_sys_enter *ctx)
 {
@@ -335,7 +464,7 @@ int handle_openat2(struct trace_event_raw_sys_enter *ctx)
 SEC("tracepoint/syscalls/sys_enter_mount")
 int handle_mount(struct trace_event_raw_sys_enter *ctx)
 {
-    struct event *e = new_event(EVENT_MOUNT);
+    struct event *e = reserve_event(EVENT_MOUNT);
     if (!e)
         return 0;
 
@@ -344,30 +473,35 @@ int handle_mount(struct trace_event_raw_sys_enter *ctx)
     const char *fstype   = (const char *)ctx->args[2];
     e->flags = (__u64)ctx->args[3];
 
-    if (dir_name)
-        bpf_probe_read_user_str(&e->filename, sizeof(e->filename), dir_name);
-    if (dev_name)
-        bpf_probe_read_user_str(&e->target, sizeof(e->target), dev_name);
-    if (fstype)
-        bpf_probe_read_user_str(&e->args, sizeof(e->args), fstype);
+    if (dir_name && bpf_probe_read_user_str(&e->filename, sizeof(e->filename), dir_name) < 0) {
+        count_string_read_failure(); // keep the event without the string
+    }
+    if (dev_name && bpf_probe_read_user_str(&e->target, sizeof(e->target), dev_name) < 0) {
+        count_string_read_failure(); // keep the event without the string
+    }
+    if (fstype && bpf_probe_read_user_str(&e->args, sizeof(e->args), fstype) < 0) {
+        count_string_read_failure(); // keep the event without the string
+    }
 
-    submit(e);
+    submit_reserved(e);
     return 0;
 }
 
-SEC("tracepoint/syscalls/sys_enter_umount2")
+// On x86_64/arm64 the syscall tracepoint is sys_enter_umount (umount2 is the libc wrapper).
+SEC("tracepoint/syscalls/sys_enter_umount")
 int handle_umount(struct trace_event_raw_sys_enter *ctx)
 {
-    struct event *e = new_event(EVENT_UMOUNT);
+    struct event *e = reserve_event(EVENT_UMOUNT);
     if (!e)
         return 0;
 
     const char *target = (const char *)ctx->args[0];
     e->flags = (__u64)ctx->args[1];
-    if (target)
-        bpf_probe_read_user_str(&e->filename, sizeof(e->filename), target);
+    if (target && bpf_probe_read_user_str(&e->filename, sizeof(e->filename), target) < 0) {
+        count_string_read_failure(); // keep the event without the string
+    }
 
-    submit(e);
+    submit_reserved(e);
     return 0;
 }
 
@@ -375,7 +509,7 @@ int handle_umount(struct trace_event_raw_sys_enter *ctx)
 SEC("tracepoint/syscalls/sys_enter_ptrace")
 int handle_ptrace(struct trace_event_raw_sys_enter *ctx)
 {
-    struct event *e = new_event(EVENT_PTRACE);
+    struct event *e = reserve_event(EVENT_PTRACE);
     if (!e)
         return 0;
 
@@ -383,14 +517,14 @@ int handle_ptrace(struct trace_event_raw_sys_enter *ctx)
     e->flags      = (__u64)ctx->args[0]; // ptrace request
     e->target_pid = (__u32)ctx->args[1]; // target PID
 
-    submit(e);
+    submit_reserved(e);
     return 0;
 }
 
 SEC("tracepoint/syscalls/sys_enter_process_vm_readv")
 int handle_process_vm_readv(struct trace_event_raw_sys_enter *ctx)
 {
-    struct event *e = new_event(EVENT_PTRACE);
+    struct event *e = reserve_event(EVENT_PTRACE);
     if (!e)
         return 0;
 
@@ -398,7 +532,7 @@ int handle_process_vm_readv(struct trace_event_raw_sys_enter *ctx)
     e->target_pid = (__u32)ctx->args[0]; // target PID
     e->flags      = (__u64)ctx->args[2]; // liovcnt
 
-    submit(e);
+    submit_reserved(e);
     return 0;
 }
 
@@ -406,38 +540,38 @@ int handle_process_vm_readv(struct trace_event_raw_sys_enter *ctx)
 SEC("tracepoint/syscalls/sys_enter_setuid")
 int handle_setuid(struct trace_event_raw_sys_enter *ctx)
 {
-    struct event *e = new_event(EVENT_PRIV);
+    struct event *e = reserve_event(EVENT_PRIV);
     if (!e)
         return 0;
 
     e->sub_kind   = PRIV_OP_SETUID;
     e->target_uid = (__u32)ctx->args[0];
-    submit(e);
+    submit_reserved(e);
     return 0;
 }
 
 SEC("tracepoint/syscalls/sys_enter_setgid")
 int handle_setgid(struct trace_event_raw_sys_enter *ctx)
 {
-    struct event *e = new_event(EVENT_PRIV);
+    struct event *e = reserve_event(EVENT_PRIV);
     if (!e)
         return 0;
 
     e->sub_kind   = PRIV_OP_SETGID;
     e->target_uid = (__u32)ctx->args[0];
-    submit(e);
+    submit_reserved(e);
     return 0;
 }
 
 SEC("tracepoint/syscalls/sys_enter_capset")
 int handle_capset(struct trace_event_raw_sys_enter *ctx)
 {
-    struct event *e = new_event(EVENT_PRIV);
+    struct event *e = reserve_event(EVENT_PRIV);
     if (!e)
         return 0;
 
     e->sub_kind = PRIV_OP_CAPSET;
-    submit(e);
+    submit_reserved(e);
     return 0;
 }
 
@@ -445,7 +579,7 @@ int handle_capset(struct trace_event_raw_sys_enter *ctx)
 SEC("tracepoint/syscalls/sys_enter_bpf")
 int handle_bpf(struct trace_event_raw_sys_enter *ctx)
 {
-    struct event *e = new_event(EVENT_BPF);
+    struct event *e = reserve_event(EVENT_BPF);
     if (!e)
         return 0;
 
@@ -460,8 +594,9 @@ int handle_bpf(struct trace_event_raw_sys_enter *ctx)
         } else if (cmd == BPF_OBJ_PIN || cmd == BPF_OBJ_GET) {
             __u64 path_ptr = BPF_CORE_READ_USER(uattr, pathname);
             e->aux_id = BPF_CORE_READ_USER(uattr, bpf_fd);
-            if (path_ptr)
-                bpf_probe_read_user_str(&e->filename, sizeof(e->filename), (const char *)path_ptr);
+            if (path_ptr && bpf_probe_read_user_str(&e->filename, sizeof(e->filename), (const char *)path_ptr) < 0) {
+                count_string_read_failure(); // keep the event without the string
+            }
         } else if (cmd == BPF_PROG_ATTACH || cmd == BPF_PROG_DETACH) {
             e->aux_id     = BPF_CORE_READ_USER(uattr, target_fd);
             e->target_uid = BPF_CORE_READ_USER(uattr, attach_bpf_fd);
@@ -474,6 +609,223 @@ int handle_bpf(struct trace_event_raw_sys_enter *ctx)
         }
     }
 
-    submit(e);
+    submit_reserved(e);
+    return 0;
+}
+
+// --- io_uring monitoring (async I/O EDR blind-spot closure) ---------------
+SEC("tracepoint/syscalls/sys_enter_io_uring_setup")
+int handle_io_uring_setup(struct trace_event_raw_sys_enter *ctx)
+{
+    struct event *e = reserve_event(EVENT_IO_URING);
+    if (!e)
+        return 0;
+
+    e->sub_kind = IO_URING_OP_SETUP;
+    e->aux_id = (__u32)ctx->args[0]; // entries
+    struct io_uring_params *params = (struct io_uring_params *)ctx->args[1];
+    if (params)
+        e->flags = (__u64)BPF_CORE_READ_USER(params, flags);
+
+    submit_reserved(e);
+    return 0;
+}
+
+SEC("tracepoint/syscalls/sys_enter_io_uring_enter")
+int handle_io_uring_enter(struct trace_event_raw_sys_enter *ctx)
+{
+    struct event *e = reserve_event(EVENT_IO_URING);
+    if (!e)
+        return 0;
+
+    e->sub_kind   = IO_URING_OP_ENTER;
+    e->aux_id     = (__u32)ctx->args[0]; // fd
+    e->target_pid = (__u32)ctx->args[1]; // to_submit
+    e->target_uid = (__u32)ctx->args[2]; // min_complete
+    e->flags      = (__u64)ctx->args[3]; // flags
+
+    submit_reserved(e);
+    return 0;
+}
+
+SEC("tracepoint/syscalls/sys_enter_io_uring_register")
+int handle_io_uring_register(struct trace_event_raw_sys_enter *ctx)
+{
+    struct event *e = reserve_event(EVENT_IO_URING);
+    if (!e)
+        return 0;
+
+    e->sub_kind   = IO_URING_OP_REGISTER;
+    e->aux_id     = (__u32)ctx->args[0]; // fd
+    e->flags      = (__u64)ctx->args[1]; // opcode
+    e->target_pid = (__u32)ctx->args[3]; // nr_args
+
+    submit_reserved(e);
+    return 0;
+}
+
+// --- fsconfig monitoring (CVE-2022-0185 container escape) -----------------
+SEC("tracepoint/syscalls/sys_enter_fsconfig")
+int handle_fsconfig(struct trace_event_raw_sys_enter *ctx)
+{
+    struct event *e = reserve_event(EVENT_FSCONFIG);
+    if (!e)
+        return 0;
+
+    __u32 cmd = (__u32)ctx->args[1];
+    const char *key = (const char *)ctx->args[2];
+    const char *val = (const char *)ctx->args[3];
+    int aux = (int)ctx->args[4];
+
+    e->aux_id = (__u32)ctx->args[0]; // fd
+    e->flags  = cmd;
+
+    __u32 zero = 0;
+    struct fsconfig_buf *fb = bpf_map_lookup_elem(&fsconfig_scratch, &zero);
+    if (fb) {
+        if (key) {
+            long kn = bpf_probe_read_user_str(fb->buf, 512, key);
+            if (kn < 0) {
+                count_string_read_failure(); // keep the event without the string
+            }
+            if (kn > 0) {
+                e->target_pid = (__u32)(kn - 1); // key_len
+                bpf_probe_read_kernel_str(&e->filename, sizeof(e->filename), fb->buf);
+            }
+        }
+        if (val && (cmd == FSCONFIG_SET_STRING || cmd == FSCONFIG_SET_PATH || cmd == FSCONFIG_SET_PATH_EMPTY)) {
+            long vn = bpf_probe_read_user_str(fb->buf, FSCONFIG_SCRATCH_LEN, val);
+            if (vn < 0) {
+                count_string_read_failure(); // keep the event without the string
+            }
+            if (vn > 0)
+                e->target_uid = (__u32)(vn - 1); // value_len
+        } else if (cmd == FSCONFIG_SET_BINARY && aux > 0) {
+            e->target_uid = (__u32)aux;
+        }
+    }
+
+    submit_reserved(e);
+    return 0;
+}
+
+// --- chdir monitoring (CVE-2024-21626 Leaky Vessels) ----------------------
+SEC("tracepoint/syscalls/sys_enter_chdir")
+int handle_chdir(struct trace_event_raw_sys_enter *ctx)
+{
+    struct event *e = reserve_event(EVENT_CHDIR);
+    if (!e)
+        return 0;
+
+    const char *path = (const char *)ctx->args[0];
+    if (path && bpf_probe_read_user_str(&e->filename, sizeof(e->filename), path) < 0) {
+        count_string_read_failure(); // keep the event without the string
+    }
+
+    submit_reserved(e);
+    return 0;
+}
+
+// --- Kernel module loading (T1547.006) ------------------------------------
+SEC("tracepoint/syscalls/sys_enter_init_module")
+int handle_init_module(struct trace_event_raw_sys_enter *ctx)
+{
+    struct event *e = reserve_event(EVENT_MODULE_LOAD);
+    if (!e)
+        return 0;
+
+    e->sub_kind = MODULE_OP_INIT;
+    e->flags    = (__u64)ctx->args[1]; // len
+    const char *uargs = (const char *)ctx->args[2];
+    if (uargs && bpf_probe_read_user_str(&e->args, sizeof(e->args), uargs) < 0) {
+        count_string_read_failure(); // keep the event without the string
+    }
+
+    submit_reserved(e);
+    return 0;
+}
+
+SEC("tracepoint/syscalls/sys_enter_finit_module")
+int handle_finit_module(struct trace_event_raw_sys_enter *ctx)
+{
+    struct event *e = reserve_event(EVENT_MODULE_LOAD);
+    if (!e)
+        return 0;
+
+    __u32 fd    = (__u32)ctx->args[0];
+    e->sub_kind = MODULE_OP_FINIT;
+    e->aux_id   = fd;
+    e->flags    = (__u64)ctx->args[2]; // flags
+
+    const char *uargs = (const char *)ctx->args[1];
+    if (uargs && bpf_probe_read_user_str(&e->args, sizeof(e->args), uargs) < 0) {
+        count_string_read_failure(); // keep the event without the string
+    }
+
+    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+    struct files_struct *files = BPF_CORE_READ(task, files);
+    struct fdtable *fdt = BPF_CORE_READ(files, fdt);
+    unsigned int max_fds = BPF_CORE_READ(fdt, max_fds);
+    struct file **fd_array = BPF_CORE_READ(fdt, fd);
+    if (fd_array && fd < max_fds && fd < 1024) {
+        struct file *f = NULL;
+        bpf_probe_read_kernel(&f, sizeof(f), fd_array + (fd & 1023));
+        if (f) {
+            const unsigned char *name = BPF_CORE_READ(f, f_path.dentry, d_name.name);
+            if (name)
+                bpf_probe_read_kernel_str(&e->filename, sizeof(e->filename), name);
+        }
+    }
+
+    submit_reserved(e);
+    return 0;
+}
+
+// --- unlinkat monitoring (T1070.004 mass file deletion) -------------------
+SEC("tracepoint/syscalls/sys_enter_unlinkat")
+int handle_unlinkat(struct trace_event_raw_sys_enter *ctx)
+{
+    struct event *e = reserve_event(EVENT_UNLINK);
+    if (!e)
+        return 0;
+
+    e->aux_id = (__u32)ctx->args[0]; // dfd
+    e->flags  = (__u64)ctx->args[2]; // flag
+    const char *path = (const char *)ctx->args[1];
+    if (path && bpf_probe_read_user_str(&e->filename, sizeof(e->filename), path) < 0) {
+        count_string_read_failure(); // keep the event without the string
+    }
+
+    submit_reserved(e);
+    return 0;
+}
+
+// --- setns / unshare monitoring (T1611 namespace escape) ------------------
+SEC("tracepoint/syscalls/sys_enter_setns")
+int handle_setns(struct trace_event_raw_sys_enter *ctx)
+{
+    struct event *e = reserve_event(EVENT_NAMESPACE);
+    if (!e)
+        return 0;
+
+    e->sub_kind = NS_OP_SETNS;
+    e->aux_id   = (__u32)ctx->args[0]; // fd
+    e->flags    = (__u64)ctx->args[1]; // nstype
+
+    submit_reserved(e);
+    return 0;
+}
+
+SEC("tracepoint/syscalls/sys_enter_unshare")
+int handle_unshare(struct trace_event_raw_sys_enter *ctx)
+{
+    struct event *e = reserve_event(EVENT_NAMESPACE);
+    if (!e)
+        return 0;
+
+    e->sub_kind = NS_OP_UNSHARE;
+    e->flags    = (__u64)ctx->args[0]; // unshare_flags
+
+    submit_reserved(e);
     return 0;
 }

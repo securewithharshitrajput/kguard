@@ -256,6 +256,18 @@ func (g *Graph) Record(e *events.Event) {
 		bid := "file:bpf:" + obj
 		g.upsertNodeLocked(bid, NodeFile, obj, map[string]string{"op": e.Op}, ts)
 		g.addEdgeLocked(procID, bid, EdgeLoadedBPF, ts)
+	case events.KindChdir:
+		if e.Filename != "" {
+			fid := "file:" + e.Filename
+			g.upsertNodeLocked(fid, NodeFile, e.Filename, nil, ts)
+			g.addEdgeLocked(procID, fid, EdgeOpened, ts)
+		}
+	case events.KindUnlink:
+		if e.Filename != "" {
+			fid := "file:" + e.Filename
+			g.upsertNodeLocked(fid, NodeFile, e.Filename, nil, ts)
+			g.addEdgeLocked(procID, fid, EdgeWroteTo, ts)
+		}
 	}
 }
 

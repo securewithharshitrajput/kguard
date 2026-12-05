@@ -38,7 +38,7 @@ var (
 		"container": true, "uid": true, "comm": true,
 	}
 	validThresholdGroupBy = map[string]bool{
-		"": true, "pid": true, "uid": true, "comm": true,
+		"": true, "pid": true, "ppid": true, "uid": true, "comm": true,
 		"container": true, "src_ip": true, "global": true,
 	}
 	validThresholdDistinct = map[string]bool{
@@ -47,9 +47,10 @@ var (
 	netEvents = map[string]bool{"connect": true, "accept": true}
 	pathEvents = map[string]bool{
 		"exec": true, "file": true, "mount": true, "umount": true, "bpf": true,
+		"fsconfig": true, "chdir": true, "module_load": true, "unlink": true,
 	}
-	argsEvents = map[string]bool{"exec": true, "mount": true}
-	opEvents   = map[string]bool{"ptrace": true, "priv": true, "bpf": true}
+	argsEvents = map[string]bool{"exec": true, "mount": true, "module_load": true}
+	opEvents   = map[string]bool{"ptrace": true, "priv": true, "bpf": true, "io_uring": true, "fsconfig": true, "module_load": true, "namespace": true}
 )
 
 // Validate checks every rule for structural errors, DSL scoping mismatches,
@@ -268,11 +269,25 @@ func validateMatchSpec(ruleID, prefix string, m *MatchSpec, rep *ValidationRepor
 				Message: fmt.Sprintf("args_contains is invalid on event=%q (only valid for exec/mount)", ev),
 			})
 		}
-		if len(m.Op) > 0 && !opEvents[ev] {
+		if (len(m.Op) > 0 || len(m.Cmd) > 0) && !opEvents[ev] {
 			rep.Errors = append(rep.Errors, ValidationIssue{
 				RuleID:  ruleID,
 				Field:   prefix + ".op",
-				Message: fmt.Sprintf("op is invalid on event=%q (only valid for ptrace/priv/bpf)", ev),
+				Message: fmt.Sprintf("op/cmd is invalid on event=%q", ev),
+			})
+		}
+		if m.MinToSubmit != nil && ev != "io_uring" {
+			rep.Errors = append(rep.Errors, ValidationIssue{
+				RuleID:  ruleID,
+				Field:   prefix + ".min_to_submit",
+				Message: fmt.Sprintf("min_to_submit is invalid on event=%q (only valid for io_uring)", ev),
+			})
+		}
+		if (m.MinKeyLen != nil || m.MinValueLen != nil) && ev != "fsconfig" {
+			rep.Errors = append(rep.Errors, ValidationIssue{
+				RuleID:  ruleID,
+				Field:   prefix,
+				Message: fmt.Sprintf("min_key_len/min_value_len is invalid on event=%q (only valid for fsconfig)", ev),
 			})
 		}
 		if m.TargetPID != nil && ev != "ptrace" {
@@ -327,6 +342,16 @@ func validateMatchSpec(ruleID, prefix string, m *MatchSpec, rep *ValidationRepor
 		}
 	}
 
+	for _, f := range m.FlagsAny {
+		if _, ok := parseFlagBit(f); !ok {
+			rep.Errors = append(rep.Errors, ValidationIssue{
+				RuleID:  ruleID,
+				Field:   prefix + ".flags_any",
+				Message: fmt.Sprintf("unknown flag %q in flags_any", f),
+			})
+		}
+	}
+
 	checkOverlap(ruleID, prefix+".comm", m.Comm, m.NotComm, &rep.Errors)
 	checkOverlap(ruleID, prefix+".parent_comm", m.ParentComm, m.NotParentComm, &rep.Errors)
 	checkOverlap(ruleID, prefix+".ancestor", m.Ancestor, m.NotAncestor, &rep.Errors)
@@ -363,7 +388,7 @@ func checkOverlap(ruleID, field string, inc, exc []string, errs *[]ValidationIss
 
 func isMatchEmpty(m *MatchSpec) bool {
 	return m.Event == "" &&
-		len(m.Comm) == 0 && len(m.NotComm) == 0 &&
+		len(m.Comm) == 0 && len(m.NotComm) == 0 && len(m.NotCommPrefix) == 0 &&
 		len(m.ParentComm) == 0 && len(m.NotParentComm) == 0 &&
 		len(m.Ancestor) == 0 && len(m.NotAncestor) == 0 &&
 		len(m.User) == 0 && len(m.NotUser) == 0 &&
@@ -373,7 +398,8 @@ func isMatchEmpty(m *MatchSpec) bool {
 		len(m.DstPort) == 0 && len(m.NotDstPort) == 0 &&
 		len(m.SrcIP) == 0 && len(m.DstIP) == 0 &&
 		len(m.DstCIDR) == 0 && len(m.NotDstCIDR) == 0 &&
-		len(m.Op) == 0 && m.TargetUID == nil && m.TargetPID == nil &&
-		m.MinUID == nil && m.MaxUID == nil && m.ContainerOnly == nil &&
-		len(m.Namespace) == 0
+		len(m.Op) == 0 && len(m.Cmd) == 0 && m.TargetUID == nil && m.TargetPID == nil &&
+		m.MinUID == nil && m.MaxUID == nil && m.MinToSubmit == nil &&
+		m.MinKeyLen == nil && m.MinValueLen == nil && len(m.FlagsAny) == 0 &&
+		m.ContainerOnly == nil && len(m.Namespace) == 0
 }

@@ -2,7 +2,21 @@
 
 > The honest answer to **"Can I sell this yet?"**
 >
-> _Assessed: 2026-12-04 · Assessor hosts: Fedora 44 (`7.3.x`, Ryzen 5 5600H) + AWS EC2 `t3.micro` Ubuntu 24.04 (`6.8.0-1008-aws` & `7.0.0-1018-aws`)._
+> _Assessed: 2026-12-05 (Round 5) · Assessor hosts: Fedora 44 (`7.3.6`, Ryzen 5 5600H) + AWS EC2 `t3.micro` Ubuntu 24.04 (`6.8.0-1008-aws` & `7.0.0-1018-aws`)._
+
+## Round 5 Reliability & Coverage Gate (2026-12-05, AWS `t3.micro` `7.0.0-1018-aws`)
+
+| Check | Status | Evidence |
+| --- | --- | --- |
+| Intermittent file-event loss | **PASS** | **1000/1000** `cat /etc/shadow` (`exec_cat=1000`, `file_shadow=1000`, `read-etc-shadow=1000`, `kguard_ringbuf_reserve_failures_total=0`, `kguard_string_read_failures_total=0`) after `fexit/do_sys_openat2`, `initialized_map` (`ALL_HOOKS_READY`), 8 MiB ringbuf, and per-CPU tracepoint attach |
+| `io_uring` evasion detected | **PARTIAL** | `liburing` PoC (`IORING_OP_OPENAT /etc/shadow`, `IORING_OP_READ`, `IORING_OP_CONNECT 192.0.2.1:4444`): `io_uring_setup` (1) + `io_uring_enter` (4) captured, `io-uring-activity` fired 3×, `tcp_connect` caught `192.0.2.1:4444` (`connect-to-mining-pool-port`, `tmp-exec-then-external-connect`); `IORING_OP_OPENAT` file path inside SQE remains invisible as `KindFile` |
+| CVE-2022-0185 detected | **PARTIAL / BLOCKED (patched kernel)** | Live `7.0.0-1018-aws` is patched against CVE-2022-0185 heap overflow (real exploit requires unpatched `<5.16.2` VM); `FSCONFIG_SET_STRING` ×20 pattern captured 40/40 across CPU 0/1 and fired `container-escape-fsconfig` (benign ×4 = `0` alerts) |
+| CVE-2024-21626 detected | **PASS** | Docker container `chdir("/proc/self/fd/3")` attributed in-kernel (`in_container=true`) and fired `container-cwd-escape` |
+| `init_module` / `finit_module` detected | **PASS** | `sudo insmod /lib/modules/7.0.0-1018-aws/kernel/drivers/block/nbd.ko.zst` captured `finit_module nbd.ko.zst` and fired `kernel-module-load` |
+| Namespace escape (`setns`/`unshare`) detected | **PASS** | Host `unshare -m -p -n` = `0` alerts; Docker container `unshare -m -p -n` = `1` alert (`namespace-escape-attempt`, `in_container=true`); benign `docker run`/`exec` = `0` FP |
+| Mass file deletion (`unlinkat`) detected | **PASS** | 150 `unlinkat` calls captured `150/150` across CPU 0/1 and fired `mass-file-deletion` |
+| CALDERA detection rate | **8/12 techniques (66.7%; 8/8 PrivEsc/Post-Ex)** | Live CALDERA 5.4.0 + Sandcat on `t3.micro` (`Discovery` + `Privilege Escalation`): 8/12 executed Linux techniques fired alert rules (`T1548`, `T1574.010`, `T1082`, `T1046`, `T1036.005`, `T1070.003`, `T1552.004`, `T1552.003`); 4 benign Discovery commands (`T1033`, `T1087.001`, `T1069.001`, `T1018`) captured via `exec`/`file` without alerting |
+| FPR under 60-min load spikes | **PASS (`0` workload FP)** | `01:01:53` continuous run on `t3.micro` with 10× `stress-ng` (`400M` VM + 2 CPU × 60s), 20×50 `/bin/true`, `logrotate -f`, `apt-get update`, `systemctl restart cron rsyslog`, `docker run/exec`: `18,126` events, `0` drops, `0` reserve/string failures, `0.44%` avg CPU (`16.25s / 3713s`), `57.5 MiB` RSS, `0` workload alerts (`1` diagnostic SSH `ls /tmp/...` hit excluded) |
 
 ## TL;DR
 
@@ -45,7 +59,7 @@
 | 1 | Code builds (static, multi-arch bindings) | **PASS** | `make build` → exit 0, `bin/kguard` produced; `CGO_ENABLED=0` distroless-ready (`Dockerfile`) |
 | 2 | Unit tests + race detector | **PASS** | `go test -race ./...` → **all packages ok** (provenance 26.8s, selfprotect, chaos, e2e) on 2026-12-03 |
 | 3 | `go vet` clean | **PASS** | `go vet ./...` → exit 0 |
-| 4 | Rule DSL validates | **PASS** | `kguard rules validate` → 24 rules, 0 warnings |
+| 4 | Rule DSL validates | **PASS** | `kguard rules validate` → 41 rules (39 default + 2 CIS), 0 warnings |
 | 5 | Attack detection (replay) | **PASS** | 14 events → **13 alerts** across exec/file/mount/ptrace/bpf/net chains |
 | 6 | No false positives (benign replay) | **PASS** | 6 benign events → **0 alerts** |
 | 7 | Self-protection | **PASS (LIVE)** | `selfprotect-bpf-tamper` (critical, T1562.001) fired on the real kernel when `bpftool prog load` ran — 2026-12-03 log, plus unit tamper matrix + foreign-agent no-false-positive regression |

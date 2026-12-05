@@ -8,10 +8,10 @@ import (
 )
 
 func TestRawEventSize(t *testing.T) {
-	// Must match C `struct event` in bpf/common.h (720 bytes, 8-byte aligned).
+	// Must match C `struct event` in bpf/common.h (2512 bytes, 8-byte aligned).
 	got := binary.Size(rawEvent{})
-	if got != 720 {
-		t.Fatalf("rawEvent size = %d, want 720", got)
+	if got != 2512 {
+		t.Fatalf("rawEvent size = %d, want 2512", got)
 	}
 }
 

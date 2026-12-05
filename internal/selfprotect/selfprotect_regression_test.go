@@ -31,6 +31,14 @@ func TestForeignBPFIntrospectionNoFalsePositive(t *testing.T) {
 			name: "cilium_obj_pin_own_bpffs_dir",
 			ev:   &events.Event{Kind: events.KindBPF, Op: "BPF_OBJ_PIN", Pid: 9004, Comm: "cilium-agent", Filename: "/sys/fs/bpf/tc/globals/cilium_lxc"},
 		},
+		{
+			name: "systemd_cgroup_device_prog_load",
+			ev:   &events.Event{Kind: events.KindBPF, Op: "BPF_PROG_LOAD", Pid: 1, Comm: "systemd", Filename: "sd_devices", AuxID: 15},
+		},
+		{
+			name: "runc_container_cgroup_prog_load",
+			ev:   &events.Event{Kind: events.KindBPF, Op: "BPF_PROG_LOAD", Pid: 5717, Comm: "runc", AuxID: 1},
+		},
 	}
 
 	for _, tc := range benignOps {

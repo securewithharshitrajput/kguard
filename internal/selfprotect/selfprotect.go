@@ -98,10 +98,27 @@ func (g *Guard) Inspect(e *events.Event) (string, bool) {
 			}
 
 		case "BPF_PROG_LOAD":
+			if isKnownBenignBPFLoader(e) {
+				return "", false
+			}
 			return fmt.Sprintf("process %q (pid=%d) loaded an eBPF program (%s, prog_type=%d)", e.Comm, e.Pid, e.Filename, e.AuxID), true
 		}
 	}
 	return "", false
+}
+
+// isKnownBenignBPFLoader excludes standard OS/container/CNI daemons that
+// legitimately load cgroup device or networking eBPF programs during normal
+// service restarts and container launches.
+func isKnownBenignBPFLoader(e *events.Event) bool {
+	const progTypeCgroupDevice = 15
+	switch e.Comm {
+	case "systemd":
+		return e.Pid == 1 || e.AuxID == progTypeCgroupDevice || strings.HasPrefix(e.Filename, "sd_")
+	case "runc", "crun", "containerd", "containerd-shim", "dockerd", "cilium-agent", "tetragon":
+		return true
+	}
+	return false
 }
 
 // VerifyPinnedIntegrity checks that expected pinned map files still exist if pinDir is configured.

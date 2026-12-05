@@ -239,6 +239,28 @@ func runCmd(args []string) {
 	// Background loss-accounting, backpressure, and self-protection integrity monitor.
 	go monitorHealth(ld, spGuard, met, fleetState, sink, otlpExp, stopCh)
 
+	type rawRec struct {
+		data []byte
+		err  error
+	}
+	readCh := make(chan rawRec, 256)
+	go func() {
+		for {
+			raw, err := ld.Read()
+			readCh <- rawRec{data: raw, err: err}
+			if err != nil && loader.Closed(err) {
+				return
+			}
+		}
+	}()
+
+	// Open the kernel-side gate only now that every hook is attached and the
+	// ring-buffer reader goroutine is running, then announce readiness so
+	// callers that wait for ALL_HOOKS_READY cannot start a workload early.
+	if err := ld.SetInitialized(); err != nil {
+		fatal("setting initialized flag: %v", err)
+	}
+	fmt.Println("ALL_HOOKS_READY")
 	fmt.Println("kguard is running. Press Ctrl-C to stop.")
 
 	sig := make(chan os.Signal, 1)
@@ -249,15 +271,15 @@ func runCmd(args []string) {
 		ld.Close()
 	}()
 
-	for {
-		raw, err := ld.Read()
-		if err != nil {
-			if loader.Closed(err) {
+	for rec := range readCh {
+		if rec.err != nil {
+			if loader.Closed(rec.err) {
 				break
 			}
-			fmt.Fprintf(os.Stderr, "read error: %v\n", err)
+			fmt.Fprintf(os.Stderr, "read error: %v\n", rec.err)
 			continue
 		}
+		raw := rec.data
 
 		e, err := events.Decode(raw)
 		if err != nil {
@@ -377,28 +399,49 @@ func monitorHealth(
 				continue
 			}
 			prevLevel := bp.Level()
-			delta, emitGap, curLevel := bp.Step(st)
+			loss := bp.StepLoss(st)
+			curLevel := loss.Level
 			if curLevel != prevLevel {
 				_ = ld.SetFilterLevel(curLevel)
 				met.SetFilterLevel(curLevel)
 			}
-			if delta > 0 {
-				met.AddDropped("ringbuf_full", delta)
-				fl.RecordDrops(delta)
-				if emitGap {
-					gapEv := &events.Event{
-						Kind:         events.KindTelemetryGap,
-						TsNs:         uint64(time.Now().UnixNano()),
-						DroppedCount: delta,
-					}
-					gapRule := rules.Rule{
-						ID:          "telemetry-gap",
-						Description: fmt.Sprintf("Ring buffer dropped %d event(s); backpressure filter_level=%d.", delta, curLevel),
-						Severity:    rules.SevHigh,
-						Mitre:       "T1562",
-					}
-					sink.Alert(gapEv, []rules.Rule{gapRule}, gapRule.Description)
+			if loss.ReserveFailureDelta > 0 {
+				met.AddRingbufReserveFailures(loss.ReserveFailureDelta)
+			}
+			if loss.StringFailureDelta > 0 {
+				met.AddStringReadFailures(loss.StringFailureDelta)
+			}
+			if loss.DroppedDelta > 0 {
+				met.AddDropped("ringbuf_full", loss.DroppedDelta)
+				fl.RecordDrops(loss.DroppedDelta)
+			}
+			if loss.EmitGap {
+				gapCount := loss.DroppedDelta
+				if gapCount < loss.ReserveFailureDelta+loss.StringFailureDelta {
+					gapCount = loss.ReserveFailureDelta + loss.StringFailureDelta
 				}
+				gapEv := &events.Event{
+					Kind:         events.KindTelemetryGap,
+					TsNs:         uint64(time.Now().UnixNano()),
+					DroppedCount: gapCount,
+				}
+				gapRule := rules.Rule{
+					ID: "telemetry-gap",
+					Description: fmt.Sprintf(
+						"Kernel telemetry loss detected (dropped=%d, ringbuf_reserve_failures=%d, string_read_failures=%d); backpressure filter_level=%d.",
+						loss.DroppedDelta, loss.ReserveFailureDelta, loss.StringFailureDelta, curLevel,
+					),
+					Severity: rules.SevHigh,
+					Mitre:    "T1562",
+				}
+				met.RecordAlert(metrics.AlertRecord{
+					Time:        time.Now().UTC().Format(time.RFC3339),
+					Rule:        gapRule.ID,
+					Severity:    string(gapRule.Severity),
+					Mitre:       gapRule.Mitre,
+					Description: gapRule.Description,
+				})
+				sink.Alert(gapEv, []rules.Rule{gapRule}, gapRule.Description)
 			}
 			if err := sp.VerifyPinnedIntegrity(); err != nil {
 				gapEv := &events.Event{Kind: events.KindBPF, Op: "PIN_VERIFY"}

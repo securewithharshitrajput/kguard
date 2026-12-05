@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,6 +32,7 @@ type MatchSpec struct {
 	Event           string   `yaml:"event"`
 	Comm            []string `yaml:"comm"`
 	NotComm         []string `yaml:"not_comm"`
+	NotCommPrefix   []string `yaml:"not_comm_prefix"`
 	ParentComm      []string `yaml:"parent_comm"`
 	NotParentComm   []string `yaml:"not_parent_comm"`
 	Ancestor        []string `yaml:"ancestor"`
@@ -49,16 +51,22 @@ type MatchSpec struct {
 	DstCIDR         []string `yaml:"dst_cidr"`
 	NotDstCIDR      []string `yaml:"not_dst_cidr"`
 	Op              []string `yaml:"op"`
+	Cmd             []string `yaml:"cmd"`
 	TargetUID       *uint32  `yaml:"target_uid"`
 	TargetPID       *uint32  `yaml:"target_pid"`
 	MinUID          *uint32  `yaml:"min_uid"`
 	MaxUID          *uint32  `yaml:"max_uid"`
+	MinToSubmit     *uint32  `yaml:"min_to_submit"`
+	MinKeyLen       *uint32  `yaml:"min_key_len"`
+	MinValueLen     *uint32  `yaml:"min_value_len"`
+	FlagsAny        []string `yaml:"flags_any"`
 	ContainerOnly   *bool    `yaml:"container_only"`
 	Namespace       []string `yaml:"namespace"`
 
-	// Pre-parsed CIDRs populated at compile time.
+	// Pre-parsed CIDRs and flag masks populated at compile time.
 	dstNets    []*net.IPNet
 	notDstNets []*net.IPNet
+	flagsMask  uint64
 }
 
 // SequenceStep is one stage in a multi-step stateful sequence rule.
@@ -249,7 +257,37 @@ func compileMatch(m *MatchSpec) error {
 		}
 		m.notDstNets = append(m.notDstNets, ipNet)
 	}
+	m.flagsMask = 0
+	for _, f := range m.FlagsAny {
+		bit, ok := parseFlagBit(f)
+		if !ok {
+			return fmt.Errorf("unknown flag %q in flags_any", f)
+		}
+		m.flagsMask |= bit
+	}
 	return nil
+}
+
+var namedCloneFlags = map[string]uint64{
+	"CLONE_NEWTIME":   0x00000080,
+	"CLONE_NEWNS":     0x00020000,
+	"CLONE_NEWCGROUP": 0x02000000,
+	"CLONE_NEWUTS":    0x04000000,
+	"CLONE_NEWIPC":    0x08000000,
+	"CLONE_NEWUSER":   0x10000000,
+	"CLONE_NEWPID":    0x20000000,
+	"CLONE_NEWNET":    0x40000000,
+}
+
+func parseFlagBit(name string) (uint64, bool) {
+	k := strings.ToUpper(strings.TrimSpace(name))
+	if bit, ok := namedCloneFlags[k]; ok {
+		return bit, true
+	}
+	if v, err := strconv.ParseUint(k, 0, 64); err == nil && v != 0 {
+		return v, true
+	}
+	return 0, false
 }
 
 // Rules returns a copy of the loaded rules slice.
@@ -328,7 +366,9 @@ func matches(m *MatchSpec, e *events.Event) bool {
 		return false
 	}
 	if m.ContainerOnly != nil {
-		inContainer := e.ContainerID != ""
+		// Trust the in-kernel mount-namespace flag first; it is set even for
+		// processes that exit before userspace can read /proc/<pid>/cgroup.
+		inContainer := e.InContainer || e.ContainerID != ""
 		if *m.ContainerOnly != inContainer {
 			return false
 		}
@@ -337,6 +377,9 @@ func matches(m *MatchSpec, e *events.Event) bool {
 		return false
 	}
 	if len(m.NotComm) > 0 && containsFold(m.NotComm, e.Comm) {
+		return false
+	}
+	if len(m.NotCommPrefix) > 0 && hasAnyPrefix(e.Comm, m.NotCommPrefix) {
 		return false
 	}
 	if len(m.ParentComm) > 0 && !containsFold(m.ParentComm, e.ParentComm) {
@@ -393,6 +436,9 @@ func matches(m *MatchSpec, e *events.Event) bool {
 	if len(m.Op) > 0 && !containsFold(m.Op, e.Op) {
 		return false
 	}
+	if len(m.Cmd) > 0 && !containsFold(m.Cmd, e.Op) {
+		return false
+	}
 	if m.TargetUID != nil && e.TargetUid != *m.TargetUID {
 		return false
 	}
@@ -403,6 +449,18 @@ func matches(m *MatchSpec, e *events.Event) bool {
 		return false
 	}
 	if m.MaxUID != nil && e.Uid > *m.MaxUID {
+		return false
+	}
+	if m.MinToSubmit != nil && e.ToSubmit < *m.MinToSubmit {
+		return false
+	}
+	if m.MinKeyLen != nil && e.KeyLen < *m.MinKeyLen {
+		return false
+	}
+	if m.MinValueLen != nil && e.ValueLen < *m.MinValueLen {
+		return false
+	}
+	if m.flagsMask != 0 && (e.Flags&m.flagsMask) == 0 {
 		return false
 	}
 	return true
