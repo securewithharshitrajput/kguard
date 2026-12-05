@@ -4,7 +4,7 @@
 
 <br>
 
-**The lightweight, readable eBPF security monitor that detects multi-step attack chains, generates its own prevention policies, proves compliance, and protects the eBPF layer itself — with no central infrastructure required.**
+**The lightweight, readable eBPF security monitor that detects multi-step attack chains, generates its own prevention policies, maps detections to compliance controls, and watches for tampering with its own eBPF layer — with no central infrastructure required.**
 
 <br>
 
@@ -26,12 +26,12 @@
 
 > [!WARNING]
 > **Pre-release. Linux only. Detects but does not block by itself. If an
-> attacker controls the kernel, kguard cannot win. `io_uring` operations are
-> detected at the syscall level but the specific file/network target inside the
-> SQE may be invisible. `userfaultfd`, `kexec_load`, and `keyctl` are NOT
+> attacker controls the kernel, kguard cannot win. `io_uring` use is
+> detected at the syscall level, but a file opened or read through the ring is
+> not seen (network connects made through it are, via the `tcp_connect` hook). `userfaultfd`, `kexec_load`, and `keyctl` are NOT
 > hooked. No external security audit.**
 
-> **Proven on live kernels (`7.3.4` Fedora, `6.8.0-1008-aws` & `7.0.0-1021-aws` Ubuntu 24.04) and live Kubernetes (`kind`).** Every
+> **Tested on live kernels (`7.3.4` Fedora; `6.8.0-1008-aws`, `7.0.0-1018-aws` & `7.0.0-1021-aws` Ubuntu 24.04) and live Kubernetes (`kind`).** Every
 > code-level claim builds and passes tests from a clean checkout
 > (`make build && make test`, no root). On **2026-12-03** the privileged suite
 > ran as root on kernel `7.3.4`: **all 14 eBPF programs attached**, the on-host
@@ -48,18 +48,35 @@
 > eBPF attached** — live `/metrics` and 5× pod-kill chaos. Evidence:
 > **[docs/evidence/live-k8s-2026-12-03.md](docs/evidence/live-k8s-2026-12-03.md)**.
 >
-> **Independent AWS kernel validation (Ubuntu 24.04 / kernel `6.8.0-1008-aws` & `7.0.0-1021-aws`):**
-> Proven on a second independent distro/kernel (`t3.micro`): all **24** eBPF programs
-> loaded (`ALL_HOOKS_READY`), **2000/2000** `cat /etc/shadow` (baseline + `stress-ng --cpu 2`) with `0` ringbuf/string failures, Round 5 PoCs (`io_uring`, `fsconfig`, Docker `chdir /proc/self/fd/3`, `insmod`, Docker `unshare`) & MITRE CALDERA `5.0.0` + Sandcat verified, **60-minute** load-spike FPR run completed (`11,402` events, `444,639` rule evals, **`0` alerts / `0%` FP**), clone-to-first-alert **`96s`**, and **0 CRITICAL** CVEs in multi-arch `amd64`+`arm64` Trivy scan — see
+> **AWS validation (Ubuntu 24.04 on `t3.micro`; kernels `6.8.0-1008-aws`, `7.0.0-1018-aws`, `7.0.0-1021-aws`):**
+> all **24** eBPF programs attach (`ALL_HOOKS_READY`). On `7.0.0-1018-aws` with default
+> settings, **1000/1000** `cat /etc/shadow` runs produced 1000 exec events, 1000 file
+> events and 1000 `read-etc-shadow` alerts, with `0` ring-buffer and `0` string-read
+> failures (before this round's fix the same test lost 637 events). Syscall-pattern
+> triggers fired for `io_uring` (partial: a file opened through the ring is not seen,
+> its network connect is), `fsconfig`, `chdir` into `/proc/self/fd/N` inside Docker,
+> `insmod`, and `unshare` inside Docker. The `fsconfig` and `chdir` tests reproduce the
+> syscall patterns of CVE-2022-0185 and CVE-2024-21626, not the real exploits: the
+> kernel and runc on that host are patched. The host attack matrix passed **10/10**.
+> MITRE CALDERA `5.0.0` + Sandcat: **6 of 12** techniques raised an alert (all 12 were
+> recorded as telemetry). A **60-minute** load-spike run (stress-ng, apt, logrotate,
+> service restarts; no container starts) produced **0 alerts** over `11,402` events.
+> Clone-to-first-alert **96s**. Multi-arch `amd64`+`arm64` image built; Trivy found
+> **0 CRITICAL** CVEs in the scanned image. See
 > **[docs/evidence/real-kernel-aws-2026-12-04.md](docs/evidence/real-kernel-aws-2026-12-04.md)**,
 > **[docs/evidence/real-kernel-aws-2026-12-05.md](docs/evidence/real-kernel-aws-2026-12-05.md)**,
 > and **[docs/KERNEL_COVERAGE.md](docs/KERNEL_COVERAGE.md)**.
 >
-> **Every technical claim is now proven on real infrastructure.** What remains
-> is GHCR release tag push + non-code gates (external security audit, commercial
-> license model, design partner). See **[docs/SELL_READINESS.md](docs/SELL_READINESS.md)** for
-> the full matrix and **[docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)** for the
-> trust boundary.
+> **Not yet proven:** the real CVE-2022-0185 and CVE-2024-21626 exploits (need an
+> unpatched kernel / runc); files opened through `io_uring`; the Talos, Bottlerocket
+> and Flatcar presets on live clusters (only `helm lint` / `kubeconform` so far); a
+> signed GHCR release; an external security audit, a commercial license model and a
+> design partner. **Known issues:** in testing, a few events from very short-lived
+> processes were not recorded while every loss counter stayed at `0` (for example 6
+> of 10 one-shot container processes); this is under investigation. Self-protection
+> is noisy: one `bpftool prog show` raised about 150 CRITICAL alerts. See
+> **[docs/SELL_READINESS.md](docs/SELL_READINESS.md)** for the full matrix and
+> **[docs/THREAT_MODEL.md](docs/THREAT_MODEL.md)** for the trust boundary.
 >
 > ```bash
 > sudo -E ./test/e2e/real_kernel_attack_matrix.sh      # live BPF + attack matrix (PASS 2026-12-03)
@@ -75,15 +92,15 @@ kguard sits inside the **Linux kernel** via [eBPF](https://ebpf.io/) CO-RE (Comp
 
 ## Highlights
 
-- **Full kernel syscall coverage:** `sched_process_exec` (2048-byte argv), `sched_process_exit`, `tcp_connect`, `inet_csk_accept`, `openat`/`openat2` (`fexit/do_sys_openat2` across all CPUs), `mount`/`umount`, `ptrace`/`process_vm_readv`, `setuid`/`setgid`/`capset`, `bpf()`, `io_uring_{setup,enter,register}`, `fsconfig`, `chdir`, `init_module`/`finit_module`, `unlinkat`, and `setns`/`unshare` *(24 eBPF CO-RE programs with per-CPU tracepoint attachment across all online CPUs; see [docs/KERNEL_COVERAGE.md](docs/KERNEL_COVERAGE.md) for audited gaps)*.
-- **Explicit loss accounting & backpressure:** Never fails silently — tracks per-CPU ring-buffer drops, `bpf_ringbuf_reserve()` NULL failures (`kguard_ringbuf_reserve_failures_total`), and `bpf_probe_read_user_str()` negative failures (`kguard_string_read_failures_total`) in `stats_map`, gates pre-ready startup via `initialized_map` (`ALL_HOOKS_READY`), emits `telemetry_gap` alerts, and escalates in-kernel `filter_level` under pressure.
+- **Broad kernel syscall coverage:** `sched_process_exec` (2048-byte argv), `sched_process_exit`, `tcp_connect`, `inet_csk_accept`, `openat`/`openat2` (`fexit/do_sys_openat2` across all CPUs), `mount`/`umount`, `ptrace`/`process_vm_readv`, `setuid`/`setgid`/`capset`, `bpf()`, `io_uring_{setup,enter,register}`, `fsconfig`, `chdir`, `init_module`/`finit_module`, `unlinkat`, and `setns`/`unshare` *(24 eBPF CO-RE programs with per-CPU tracepoint attachment across all online CPUs; see [docs/KERNEL_COVERAGE.md](docs/KERNEL_COVERAGE.md) for audited gaps)*.
+- **Explicit loss accounting & backpressure:** Counts kernel-side loss instead of hiding it — tracks per-CPU ring-buffer drops, `bpf_ringbuf_reserve()` NULL failures (`kguard_ringbuf_reserve_failures_total`), and `bpf_probe_read_user_str()` negative failures (`kguard_string_read_failures_total`) in `stats_map`, gates pre-ready startup via `initialized_map` (`ALL_HOOKS_READY`), emits `telemetry_gap` alerts, and escalates in-kernel `filter_level` under pressure.
 - **Rule DSL v2 + validator + replay harness:** Supports negation (`not_*`, `not_dst_cidr`), stateful sequences (`A -> B within 30s`), sliding-window thresholds (`distinct dst_port > 10 within 10s`), causal graph patterns, `kguard rules validate` scoping checks, and `kguard rules test --replay` *(proven via 60s native Go fuzzing, adversarial ordering/clock-skew tests, and replay fixtures)*.
 - **Causal provenance graph & blast radius:** Models `process`, `file`, `network_endpoint`, `container`, and `user` nodes to detect multi-hop attack chains and answer `kguard trace --pid <pid>` *(proven via near-miss, reparenting, 200k-event O(1) LRU, and 8-producer `-race` tests)*.
 - **Explainable alerts & optional local LLM triage:** Structured "Why did this fire?" console + `kguard triage` / `kguard rules generate` via local Ollama *(verified live against `ollama serve` + `llama3.2:1b` and via deterministic offline fallback)*.
 - **Auto-generated adaptive profiles:** `--observe` mode emits OCI **Seccomp** profiles, Kubernetes **NetworkPolicies**, and deviation detection rules, plus `kguard profile diff`.
 - **Compliance-as-code & tamper-evident audit trail:** `kguard compliance report` (`cis-k8s`, `nsa-cisa`, `pci-dss`, `soc2`) and SHA-256 hash-chained JSONL logs (`--audit-chain`, `kguard audit verify`, with bounded `ENOSPC` fallback buffering).
-- **eBPF self-protection:** Monitors `bpf()` syscalls and `/sys/fs/bpf` against kguard's own program/map IDs and emits `CRITICAL` tamper alerts *(**fired live on a real kernel** when `bpftool prog load` ran against the pinned maps, 2026-12-03; also verified via mock probes and `--audit-chain` CLI tamper tests)*.
-- **Cloud-native & decentralized:** Prometheus `/metrics`, OTLP/HTTP JSON export (`--otlp-endpoint`, *proven against HTTP OTLP collector*), decentralized CRDT gossip (`--fleet-peers`, *proven across 3 live peer nodes with no central DB*), Kubernetes CRDs (`KguardRule`, `KguardPolicy`, `KguardAgent`, *CRD lifecycle verified against mock API*), and Helm chart with Talos/Bottlerocket/Flatcar presets *(structurally verified via `helm lint` and `kubeconform -strict`)*.
+- **eBPF self-protection:** Monitors `bpf()` syscalls and `/sys/fs/bpf` against kguard's own program/map IDs and emits `CRITICAL` tamper alerts *(**fired live on a real kernel** when `bpftool prog load` ran against the pinned maps, 2026-12-03; also verified via mock probes and `--audit-chain` CLI tamper tests; currently noisy: it raises one alert per program/map ID lookup, so a single `bpftool prog show` produces ~150 alerts)*.
+- **Cloud-native & decentralized:** Prometheus `/metrics`, OTLP/HTTP JSON export (`--otlp-endpoint`, *verified against a test OTLP/HTTP receiver*), decentralized CRDT gossip (`--fleet-peers`, *3-node convergence test over HTTP, no central DB*), Kubernetes CRDs (`KguardRule`, `KguardPolicy`, `KguardAgent`, *CRD lifecycle verified against mock API*), and Helm chart with Talos/Bottlerocket/Flatcar presets *(structurally verified via `helm lint` and `kubeconform -strict`)*.
 
 ## Quickstart
 
