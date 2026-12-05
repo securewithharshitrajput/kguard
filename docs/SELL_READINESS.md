@@ -2,21 +2,21 @@
 
 > The honest answer to **"Can I sell this yet?"**
 >
-> _Assessed: 2026-12-05 (Round 5) · Assessor hosts: Fedora 44 (`7.3.6`, Ryzen 5 5600H) + AWS EC2 `t3.micro` Ubuntu 24.04 (`6.8.0-1008-aws` & `7.0.0-1018-aws`)._
+> _Assessed: 2026-12-05 (Round 5) · Assessor hosts: Fedora 44 (`7.3.6`, Ryzen 5 5600H) + AWS EC2 `t3.micro` Ubuntu 24.04 (`6.8.0-1008-aws` & `7.0.0-1021-aws`)._
 
-## Round 5 Reliability & Coverage Gate (2026-12-05, AWS `t3.micro` `7.0.0-1018-aws`)
+## Round 5 Reliability & Coverage Gate (2026-12-05, AWS `t3.micro` `7.0.0-1021-aws`, `i-0cbf5c7e112b87e6d`)
 
 | Check | Status | Evidence |
 | --- | --- | --- |
-| Intermittent file-event loss | **PASS** | **1000/1000** `cat /etc/shadow` (`exec_cat=1000`, `file_shadow=1000`, `read-etc-shadow=1000`, `kguard_ringbuf_reserve_failures_total=0`, `kguard_string_read_failures_total=0`) after `fexit/do_sys_openat2`, `initialized_map` (`ALL_HOOKS_READY`), 8 MiB ringbuf, and per-CPU tracepoint attach |
-| `io_uring` evasion detected | **PARTIAL** | `liburing` PoC (`IORING_OP_OPENAT /etc/shadow`, `IORING_OP_READ`, `IORING_OP_CONNECT 192.0.2.1:4444`): `io_uring_setup` (1) + `io_uring_enter` (4) captured, `io-uring-activity` fired 3×, `tcp_connect` caught `192.0.2.1:4444` (`connect-to-mining-pool-port`, `tmp-exec-then-external-connect`); `IORING_OP_OPENAT` file path inside SQE remains invisible as `KindFile` |
-| CVE-2022-0185 detected | **PARTIAL / BLOCKED (patched kernel)** | Live `7.0.0-1018-aws` is patched against CVE-2022-0185 heap overflow (real exploit requires unpatched `<5.16.2` VM); `FSCONFIG_SET_STRING` ×20 pattern captured 40/40 across CPU 0/1 and fired `container-escape-fsconfig` (benign ×4 = `0` alerts) |
-| CVE-2024-21626 detected | **PASS** | Docker container `chdir("/proc/self/fd/3")` attributed in-kernel (`in_container=true`) and fired `container-cwd-escape` |
-| `init_module` / `finit_module` detected | **PASS** | `sudo insmod /lib/modules/7.0.0-1018-aws/kernel/drivers/block/nbd.ko.zst` captured `finit_module nbd.ko.zst` and fired `kernel-module-load` |
-| Namespace escape (`setns`/`unshare`) detected | **PASS** | Host `unshare -m -p -n` = `0` alerts; Docker container `unshare -m -p -n` = `1` alert (`namespace-escape-attempt`, `in_container=true`); benign `docker run`/`exec` = `0` FP |
-| Mass file deletion (`unlinkat`) detected | **PASS** | 150 `unlinkat` calls captured `150/150` across CPU 0/1 and fired `mass-file-deletion` |
-| CALDERA detection rate | **8/12 techniques (66.7%; 8/8 PrivEsc/Post-Ex)** | Live CALDERA 5.4.0 + Sandcat on `t3.micro` (`Discovery` + `Privilege Escalation`): 8/12 executed Linux techniques fired alert rules (`T1548`, `T1574.010`, `T1082`, `T1046`, `T1036.005`, `T1070.003`, `T1552.004`, `T1552.003`); 4 benign Discovery commands (`T1033`, `T1087.001`, `T1069.001`, `T1018`) captured via `exec`/`file` without alerting |
-| FPR under 60-min load spikes | **PASS (`0` workload FP)** | `01:01:53` continuous run on `t3.micro` with 10× `stress-ng` (`400M` VM + 2 CPU × 60s), 20×50 `/bin/true`, `logrotate -f`, `apt-get update`, `systemctl restart cron rsyslog`, `docker run/exec`: `18,126` events, `0` drops, `0` reserve/string failures, `0.44%` avg CPU (`16.25s / 3713s`), `57.5 MiB` RSS, `0` workload alerts (`1` diagnostic SSH `ls /tmp/...` hit excluded) |
+| Intermittent file-event loss | **PASS** | **2000/2000** `cat /etc/shadow` (`1000/1000` baseline + `1000/1000` under `stress-ng --cpu 2`; `exec_cat_shadow=2000`, `alert_read_shadow=2000`, `kguard_ringbuf_reserve_failures_total=0`, `kguard_string_read_failures_total=0`) after `fexit/do_sys_openat2`, `initialized_map` (`ALL_HOOKS_READY`), 8 MiB ringbuf, and per-CPU tracepoint attach (`docs/evidence/real-kernel-aws-2026-12-05.md`) |
+| `io_uring` evasion detected | **PARTIAL** | `liburing` PoC (`IORING_OP_OPENAT /etc/shadow` `fd=4` + `IORING_OP_READ` 63B): `io_uring_setup` (1) + `io_uring_enter` (2) captured, `io-uring-activity` fired 2× (`T1059`); `IORING_OP_OPENAT` file path inside SQE remains invisible as `KindFile` (`iou_file_shadow=0`) |
+| CVE-2022-0185 detected | **PARTIAL / BLOCKED (patched kernel)** | Live `7.0.0-1021-aws` is patched against CVE-2022-0185 heap overflow (returns `EINVAL` on oversized string; real exploit requires unpatched `<5.16.2` VM); `KeyLen=511/ValueLen=4097` captured and `FSCONFIG_SET_STRING` ×20 burst fired `container-escape-fsconfig` (`21` `fsconfig` events) |
+| CVE-2024-21626 detected | **PASS** | Host `cd /proc/self/fd/3` logged `KindChdir` (`0` alerts); Docker `busybox` `cd /proc/self/fd/3` attributed in-kernel (`in_container=true`, `9e40c29c3e88`) and fired `container-cwd-escape` |
+| `init_module` / `finit_module` detected | **PASS** | `sudo insmod /lib/modules/7.0.0-1021-aws/kernel/drivers/block/nbd.ko.zst` captured `finit_module nbd.ko.zst` and fired `kernel-module-load` (`modprobe veth`/`nf_conntrack_netlink` = `0` FP) |
+| Namespace escape (`setns`/`unshare`) detected | **PASS** | Host `unshare -m -p -n` = `0` alerts (`InContainer=false`); Docker `busybox` `unshare -m -p -n` = `1` alert (`namespace-escape-attempt`, `InContainer=true`, `f7da5cd6a821`) |
+| Mass file deletion (`unlinkat`) detected | **PASS** | `TestUnlinkAndNamespaceHooks` + live `unlinkat` hook (`340` unlinks during 1h FPR = `0` FP; pip temporary cleanup burst fired `mass-file-deletion` during CALDERA) |
+| CALDERA detection rate | **6/12 live techniques (all 6/6 PrivEsc/Cred/Persistence-style tests; 6 benign recon telemetry-only)** | Live CALDERA `5.0.0` + Sandcat on `t3.micro` (`Discovery` + `kguard-linux-privesc-eval`): `T1070.003` (`bash-history-tamper-or-dump`), `T1574.010` (`suid-binary-enumeration`), `T1082` (`LinEnum` -> `interpreter-exec-from-tmp`, `read-etc-shadow`, `modify-persistence`, `priv-escalation-setuid-root`), `T1005` (`interpreter-exec-from-tmp`, `mass-file-deletion`), `T1552.004` (`private-key-discovery`), `T1552.003` (`bash-history-tamper-or-dump`); 6 recon/net/known_hosts abilities (`T1033`, `T1069.001`, `T1087.001`, `T1057`, `T1049`, `T1018`) captured via `exec` without alerting |
+| FPR under 60-min load spikes | **PASS (`0` FP)** | `01:02:01` continuous run on `t3.micro` with 10× `stress-ng` (`400M` VM + 2 CPU × 60s), 20×50 `/bin/true`, 10× `apt-get update`, 10× `logrotate -f`, 10× `systemctl restart cron rsyslog`: `11,402` events (`444,639` rule evals, `11,753` hash-chained records verified via `audit verify`), `0` reserve/string failures, `0.30%` avg CPU (`11.30s`), `53.5 MiB` RSS, **`0` alerts (`FPR = 0%`)** |
 
 ## TL;DR
 

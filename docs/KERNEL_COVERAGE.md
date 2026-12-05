@@ -6,7 +6,7 @@
 > documents the exact attack scenarios that remain invisible for unhooked
 > syscalls or SQE-level indirection.
 >
-> _Last audited: 2026-12-05 · Kernel baselines: Fedora 44 (`7.3.x`) & Ubuntu 24.04 (`6.8.0-1008-aws`, `7.0.0-1018-aws`)._
+> _Last audited: 2026-12-05 · Kernel baselines: Fedora 44 (`7.3.x`) & Ubuntu 24.04 (`6.8.0-1008-aws`, `7.0.0-1021-aws`)._
 
 ---
 
@@ -14,11 +14,11 @@
 
 | Syscall | Hooked? | MITRE | Risk | Tested? |
 | --- | --- | --- | --- | --- |
-| `execve` / `execveat` (`sched_process_exec`) | **YES** (`tracepoint/sched/sched_process_exec`, all CPUs) | `T1059` / `T1036` | High | **YES** (unit, `-race`, `1000/1000` live AWS `7.0.0-1018-aws`, CALDERA) |
+| `execve` / `execveat` (`sched_process_exec`) | **YES** (`tracepoint/sched/sched_process_exec`, all CPUs) | `T1059` / `T1036` | High | **YES** (unit, `-race`, `2000/2000` live AWS `7.0.0-1021-aws`, CALDERA) |
 | `exit` / `exit_group` (`sched_process_exit`) | **YES** (`tracepoint/sched/sched_process_exit`, all CPUs) | — | Info | **YES** (unit, live AWS) |
-| `connect` (`fentry/tcp_connect`) | **YES** (`fentry/tcp_connect`, IPv4 `AF_INET` only) | `T1046` / `T1071` | High | **YES** (live AWS, including `IORING_OP_CONNECT`, CALDERA `scanner.py`) |
-| `accept` / `accept4` (`kretprobe/inet_csk_accept`) | **YES** (`kretprobe/inet_csk_accept`, IPv4 `AF_INET` only) | `T1190` | Medium | **YES** (live AWS `6.8.0-1008-aws` & `7.0.0-1018-aws`) |
-| `open` / `openat` / `openat2` (`fexit/do_sys_openat2` + `sys_enter_openat2` fallback) | **YES** (`fexit/do_sys_openat2`, all CPUs) | `T1003.008` / `T1053` | Critical | **YES** (`1000/1000` `cat /etc/shadow` on AWS `7.0.0-1018-aws`, `0` string-read failures) |
+| `connect` (`fentry/tcp_connect`) | **YES** (`fentry/tcp_connect`, IPv4 `AF_INET` only) | `T1046` / `T1071` | High | **YES** (live AWS, CALDERA `scanner`/C2) |
+| `accept` / `accept4` (`kretprobe/inet_csk_accept`) | **YES** (`kretprobe/inet_csk_accept`, IPv4 `AF_INET` only) | `T1190` | Medium | **YES** (live AWS `6.8.0-1008-aws` & `7.0.0-1021-aws`) |
+| `open` / `openat` / `openat2` (`fexit/do_sys_openat2` + `sys_enter_openat2` fallback) | **YES** (`fexit/do_sys_openat2`, all CPUs) | `T1003.008` / `T1053` | Critical | **YES** (`2000/2000` `cat /etc/shadow` on AWS `7.0.0-1021-aws`, `0` string-read failures) |
 | `mount` (`sys_enter_mount`) | **YES** (tracepoint, all CPUs) | `T1611` | Critical | **YES** (live Docker/Kind, unit) |
 | `umount` (`sys_enter_umount`) | **YES** (tracepoint, all CPUs) | `T1562` | Medium | **YES** (live AWS) |
 | `ptrace` (`sys_enter_ptrace`) | **YES** (tracepoint, all CPUs) | `T1055.008` | High | **YES** (live AWS host matrix) |

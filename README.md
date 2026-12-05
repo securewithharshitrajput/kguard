@@ -31,7 +31,7 @@
 > SQE may be invisible. `userfaultfd`, `kexec_load`, and `keyctl` are NOT
 > hooked. No external security audit.**
 
-> **Proven on live kernels (`7.3.4` Fedora, `6.8.0-1008-aws` & `7.0.0-1018-aws` Ubuntu 24.04) and live Kubernetes (`kind`).** Every
+> **Proven on live kernels (`7.3.4` Fedora, `6.8.0-1008-aws` & `7.0.0-1021-aws` Ubuntu 24.04) and live Kubernetes (`kind`).** Every
 > code-level claim builds and passes tests from a clean checkout
 > (`make build && make test`, no root). On **2026-12-03** the privileged suite
 > ran as root on kernel `7.3.4`: **all 14 eBPF programs attached**, the on-host
@@ -48,13 +48,11 @@
 > eBPF attached** — live `/metrics` and 5× pod-kill chaos. Evidence:
 > **[docs/evidence/live-k8s-2026-12-03.md](docs/evidence/live-k8s-2026-12-03.md)**.
 >
-> **Independent AWS kernel validation (Ubuntu 24.04 / kernel `6.8.0-1008-aws` & `7.0.0-1018-aws`):**
-> Proven on a second independent distro/kernel (`t3.micro`): all 14 BPF programs
-> loaded, **10/10** host matrix PASS, **17/20** live Atomic Red Team techniques
-> fired, **60-minute** mixed real-workload test completed (1 `run-parts` FP
-> fixed & re-verified `0`), clone-to-first-alert **`96s`**, and **0 CRITICAL**
-> CVEs in multi-arch `amd64`+`arm64` Trivy scan — see
-> **[docs/evidence/real-kernel-aws-2026-12-04.md](docs/evidence/real-kernel-aws-2026-12-04.md)**
+> **Independent AWS kernel validation (Ubuntu 24.04 / kernel `6.8.0-1008-aws` & `7.0.0-1021-aws`):**
+> Proven on a second independent distro/kernel (`t3.micro`): all **24** eBPF programs
+> loaded (`ALL_HOOKS_READY`), **2000/2000** `cat /etc/shadow` (baseline + `stress-ng --cpu 2`) with `0` ringbuf/string failures, Round 5 PoCs (`io_uring`, `fsconfig`, Docker `chdir /proc/self/fd/3`, `insmod`, Docker `unshare`) & MITRE CALDERA `5.0.0` + Sandcat verified, **60-minute** load-spike FPR run completed (`11,402` events, `444,639` rule evals, **`0` alerts / `0%` FP**), clone-to-first-alert **`96s`**, and **0 CRITICAL** CVEs in multi-arch `amd64`+`arm64` Trivy scan — see
+> **[docs/evidence/real-kernel-aws-2026-12-04.md](docs/evidence/real-kernel-aws-2026-12-04.md)**,
+> **[docs/evidence/real-kernel-aws-2026-12-05.md](docs/evidence/real-kernel-aws-2026-12-05.md)**,
 > and **[docs/KERNEL_COVERAGE.md](docs/KERNEL_COVERAGE.md)**.
 >
 > **Every technical claim is now proven on real infrastructure.** What remains
