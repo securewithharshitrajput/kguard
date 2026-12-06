@@ -5,6 +5,9 @@ package fleet
 
 import (
 	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -13,7 +16,14 @@ import (
 	"time"
 )
 
-const maxGossipBodyBytes = 4 << 20
+const (
+	maxGossipBodyBytes   = 4 << 20
+	maxFleetNodes        = 1024
+	maxClockSkew         = 5 * time.Minute
+	maxAlertRuleKeyLen   = 128
+	maxAlertRulesPerNode = 512
+	gossipSigHeader      = "X-Kguard-Signature"
+)
 
 // NodeSummary is one agent's local telemetry summary (LWW + monotonic counters).
 type NodeSummary struct {
@@ -34,10 +44,72 @@ type NodeSummary struct {
 
 // State is a thread-safe CRDT state map keyed by NodeID.
 type State struct {
-	mu     sync.RWMutex
-	selfID string
-	nodes  map[string]*NodeSummary
-	wb     witnessBook
+	mu        sync.RWMutex
+	selfID    string
+	nodes     map[string]*NodeSummary
+	wb        witnessBook
+	gossipKey []byte
+}
+
+// SetGossipKey sets the shared HMAC-SHA256 key used to authenticate fleet gossip.
+func (s *State) SetGossipKey(key []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(key) == 0 {
+		s.gossipKey = nil
+		return
+	}
+	cp := make([]byte, len(key))
+	copy(cp, key)
+	s.gossipKey = cp
+}
+
+func (s *State) getGossipKey() []byte {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.gossipKey) == 0 {
+		return nil
+	}
+	cp := make([]byte, len(s.gossipKey))
+	copy(cp, s.gossipKey)
+	return cp
+}
+
+func signBody(key, body []byte) string {
+	mac := hmac.New(sha256.New, key)
+	mac.Write(body)
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+func verifyBody(key, body []byte, header string) bool {
+	const prefix = "sha256="
+	if !strings.HasPrefix(header, prefix) {
+		return false
+	}
+	got, err := hex.DecodeString(strings.TrimPrefix(header, prefix))
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write(body)
+	want := mac.Sum(nil)
+	return hmac.Equal(got, want)
+}
+
+func (s *State) sign(body []byte) string {
+	key := s.getGossipKey()
+	if len(key) == 0 {
+		return ""
+	}
+	return signBody(key, body)
+}
+
+func (s *State) verify(body []byte, header string) bool {
+	key := s.getGossipKey()
+	if len(key) == 0 {
+		return true
+	}
+	return verifyBody(key, body, header)
 }
 
 // NewState initializes a CRDT fleet State for selfID.
@@ -87,6 +159,20 @@ func (s *State) RecordAlert(ruleID string) {
 	n.UpdatedAtNs = time.Now().UTC().UnixNano()
 }
 
+func isValidNodeID(id string) bool {
+	if len(id) < 1 || len(id) > 253 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // Merge joins remote node summaries into local state using CRDT semantics:
 // monotonic counters take max(), metadata takes latest UpdatedAtNs (LWW).
 func (s *State) Merge(remote []NodeSummary) {
@@ -95,18 +181,36 @@ func (s *State) Merge(remote []NodeSummary) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	nowNs := s.wb.now().UnixNano()
+	maxFutureNs := nowNs + int64(maxClockSkew)
+
 	for _, r := range remote {
-		if r.NodeID == "" {
+		if r.NodeID == "" || r.NodeID == s.selfID {
 			continue
 		}
-		if r.NodeID != s.selfID && r.AuditHash != "" {
+		if !isValidNodeID(r.NodeID) {
+			continue
+		}
+		if r.UpdatedAtNs > maxFutureNs {
+			continue
+		}
+		if r.AuditHash != "" {
 			s.wb.observe(s.selfID, r, &pend)
 		}
 		cur, ok := s.nodes[r.NodeID]
 		if !ok {
+			if len(s.nodes) >= maxFleetNodes {
+				continue
+			}
 			cp := r
 			cp.AlertsByRule = make(map[string]uint64, len(r.AlertsByRule))
 			for k, v := range r.AlertsByRule {
+				if len(k) > maxAlertRuleKeyLen {
+					continue
+				}
+				if len(cp.AlertsByRule) >= maxAlertRulesPerNode {
+					break
+				}
 				cp.AlertsByRule[k] = v
 			}
 			s.nodes[r.NodeID] = &cp
@@ -119,7 +223,14 @@ func (s *State) Merge(remote []NodeSummary) {
 			cur.DropsTotal = r.DropsTotal
 		}
 		for k, v := range r.AlertsByRule {
-			if v > cur.AlertsByRule[k] {
+			if len(k) > maxAlertRuleKeyLen {
+				continue
+			}
+			curVal, exists := cur.AlertsByRule[k]
+			if !exists && len(cur.AlertsByRule) >= maxAlertRulesPerNode {
+				continue
+			}
+			if v > curVal {
 				cur.AlertsByRule[k] = v
 			}
 		}
@@ -162,6 +273,32 @@ func (s *State) HandleSummary(w http.ResponseWriter, r *http.Request) {
 
 // HandleGossip receives POST /api/v1/fleet/gossip from peers, merges, and returns our snapshot.
 func (s *State) HandleGossip(w http.ResponseWriter, r *http.Request) {
+	key := s.getGossipKey()
+	if len(key) > 0 {
+		if r.Method != http.MethodPost {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxGossipBodyBytes))
+		if err != nil || !verifyBody(key, body, r.Header.Get(gossipSigHeader)) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		var incoming []NodeSummary
+		if err := json.Unmarshal(body, &incoming); err == nil {
+			s.Merge(incoming)
+		}
+		outBytes, err := json.Marshal(s.Snapshot())
+		if err != nil {
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set(gossipSigHeader, signBody(key, outBytes))
+		_, _ = w.Write(outBytes)
+		return
+	}
 	if r.Method == http.MethodPost {
 		var incoming []NodeSummary
 		if err := json.NewDecoder(io.LimitReader(r.Body, maxGossipBodyBytes)).Decode(&incoming); err == nil {
@@ -189,17 +326,33 @@ func (s *State) StartGossipLoop(peers []string, interval time.Duration, stopCh <
 				return
 			case <-t.C:
 				snap, _ := json.Marshal(s.Snapshot())
+				key := s.getGossipKey()
 				for _, peer := range peers {
 					u := strings.TrimRight(peer, "/") + "/api/v1/fleet/gossip"
-					resp, err := client.Post(u, "application/json", bytes.NewReader(snap))
+					req, err := http.NewRequest(http.MethodPost, u, bytes.NewReader(snap))
 					if err != nil {
 						continue
 					}
+					req.Header.Set("Content-Type", "application/json")
+					if len(key) > 0 {
+						req.Header.Set(gossipSigHeader, signBody(key, snap))
+					}
+					resp, err := client.Do(req)
+					if err != nil {
+						continue
+					}
+					body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxGossipBodyBytes))
+					resp.Body.Close()
+					if readErr != nil || resp.StatusCode != http.StatusOK {
+						continue
+					}
+					if len(key) > 0 && !verifyBody(key, body, resp.Header.Get(gossipSigHeader)) {
+						continue
+					}
 					var remote []NodeSummary
-					if err := json.NewDecoder(io.LimitReader(resp.Body, maxGossipBodyBytes)).Decode(&remote); err == nil {
+					if err := json.Unmarshal(body, &remote); err == nil {
 						s.Merge(remote)
 					}
-					resp.Body.Close()
 				}
 			}
 		}

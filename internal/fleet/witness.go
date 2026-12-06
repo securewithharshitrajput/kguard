@@ -121,6 +121,9 @@ func newWitnessBook() witnessBook {
 // already saw. Caller holds State.mu.
 func (b *witnessBook) observe(self string, r NodeSummary, pend *witnessPending) {
 	now := b.now().UTC()
+	if r.UpdatedAtNs > now.UnixNano()+int64(maxClockSkew) {
+		return
+	}
 	claimed := WitnessReceipt{
 		Type:          "receipt",
 		NodeID:        r.NodeID,
@@ -351,11 +354,20 @@ func ReadWitnessLog(r io.Reader) (WitnessReport, error) {
 
 // FetchWitnessReport reads GET <baseURL>/api/v1/fleet/witness from a peer.
 func FetchWitnessReport(ctx context.Context, baseURL string) (WitnessReport, error) {
+	return FetchWitnessReportWithToken(ctx, baseURL, "")
+}
+
+// FetchWitnessReportWithToken reads GET <baseURL>/api/v1/fleet/witness from a peer,
+// sending Authorization: Bearer <token> when token is non-empty.
+func FetchWitnessReportWithToken(ctx context.Context, baseURL, token string) (WitnessReport, error) {
 	var rep WitnessReport
 	u := strings.TrimRight(baseURL, "/") + "/api/v1/fleet/witness"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return rep, err
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {

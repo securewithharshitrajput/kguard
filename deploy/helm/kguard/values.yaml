@@ -18,6 +18,10 @@ metrics:
   serviceMonitor:
     enabled: false
 
+api:
+  # Name of an existing Secret with key "token" (>=32 chars). Empty = /api/* and console disabled on the node IP.
+  tokenSecret: ""
+
 otlp:
   endpoint: ""
 
@@ -33,6 +37,7 @@ pinMaps: "/sys/fs/bpf/kguard"
 fleet:
   enabled: true
   peers: ""
+  keySecret: "" # Secret with key "key" (>=32 chars); required for fleet.peers
 
 observeCronJob:
   enabled: false

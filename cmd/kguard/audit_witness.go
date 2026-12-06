@@ -23,12 +23,12 @@ type witnessVerdict struct {
 
 // loadWitnessReports reads each source: a witness log file written with
 // --witness-log, or a live peer URL (http:// or https://).
-func loadWitnessReports(sources []string) ([]fleet.WitnessReport, error) {
+func loadWitnessReports(sources []string, token string) ([]fleet.WitnessReport, error) {
 	var out []fleet.WitnessReport
 	for _, src := range sources {
 		if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			rep, err := fleet.FetchWitnessReport(ctx, src)
+			rep, err := fleet.FetchWitnessReportWithToken(ctx, src, token)
 			cancel()
 			if err != nil {
 				return nil, fmt.Errorf("witness %s: %w", src, err)

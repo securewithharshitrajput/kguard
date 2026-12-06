@@ -51,7 +51,16 @@ spec:
             - --k8s-watch
             {{- end }}
             {{- if .Values.fleet.peers }}
+            {{- if not .Values.fleet.keySecret }}
+            {{- fail "fleet.peers requires fleet.keySecret" }}
+            {{- end }}
             - --fleet-peers={{ .Values.fleet.peers }}
+            {{- end }}
+            {{- if .Values.api.tokenSecret }}
+            - --api-token-file=/etc/kguard/secrets/api/token
+            {{- end }}
+            {{- if .Values.fleet.keySecret }}
+            - --fleet-key-file=/etc/kguard/secrets/fleet/key
             {{- end }}
           env:
             - name: NODE_NAME
@@ -102,6 +111,16 @@ spec:
               mountPath: /host/proc
               readOnly: true
             {{- end }}
+            {{- if .Values.api.tokenSecret }}
+            - name: api-token
+              mountPath: /etc/kguard/secrets/api
+              readOnly: true
+            {{- end }}
+            {{- if .Values.fleet.keySecret }}
+            - name: fleet-key
+              mountPath: /etc/kguard/secrets/fleet
+              readOnly: true
+            {{- end }}
       volumes:
         # Talos, Bottlerocket, Flatcar, and modern kernels expose tracefs at /sys/kernel/tracing
         # and BTF at /sys/kernel/btf/vmlinux with zero host kernel-header or debugfs dependency.
@@ -124,4 +143,16 @@ spec:
         - name: proc-host
           hostPath:
             path: /proc
+        {{- end }}
+        {{- if .Values.api.tokenSecret }}
+        - name: api-token
+          secret:
+            secretName: {{ .Values.api.tokenSecret }}
+            defaultMode: 0400
+        {{- end }}
+        {{- if .Values.fleet.keySecret }}
+        - name: fleet-key
+          secret:
+            secretName: {{ .Values.fleet.keySecret }}
+            defaultMode: 0400
         {{- end }}

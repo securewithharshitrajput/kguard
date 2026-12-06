@@ -262,9 +262,14 @@ func auditCmd(args []string) {
 	logPath := fs.String("log", "", "hash-chained JSONL audit log")
 	witness := fs.String("witness", "", "comma-separated witness logs (--witness-log files from peers) or peer URLs to check the log against")
 	node := fs.String("node", "", "fleet node name that wrote the log (optional; detects a replaced log)")
+	apiTokenFile := fs.String("api-token-file", "", "path to file containing Bearer token (>=32 chars) for peer HTTP witness queries")
 	_ = fs.Parse(args[1:])
 	if *logPath == "" {
 		fatal("--log is required")
+	}
+	var apiToken string
+	if *apiTokenFile != "" {
+		apiToken = readSecretFile(*apiTokenFile, "api token")
 	}
 	sources := splitCSV(*witness)
 	if len(sources) == 0 {
@@ -276,7 +281,7 @@ func auditCmd(args []string) {
 		return
 	}
 
-	reports, err := loadWitnessReports(sources)
+	reports, err := loadWitnessReports(sources, apiToken)
 	if err != nil {
 		fatal("audit verification failed: %v", err)
 	}

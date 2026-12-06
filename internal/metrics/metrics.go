@@ -3,9 +3,14 @@
 package metrics
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"os"
 	"runtime"
 	"sort"
 	"strings"
@@ -16,6 +21,15 @@ import (
 )
 
 const maxRecentAlerts = 200
+
+// APIMode controls authentication and visibility of /api/* and the web console.
+type APIMode int
+
+const (
+	APIOpen     APIMode = iota // zero value: open access (used by existing tests / loopback default)
+	APIToken                   // /api/* requires Authorization: Bearer <token>; console static assets remain accessible
+	APIDisabled                // /api/* and the console return 404
+)
 
 // AlertRecord is a lightweight snapshot served on /api/v1/alerts and the UI.
 type AlertRecord struct {
@@ -54,6 +68,11 @@ type Collector struct {
 
 	extraHandlersMu sync.RWMutex
 	extraHandlers   map[string]http.HandlerFunc
+
+	authMu       sync.RWMutex
+	apiMode      APIMode
+	apiTokenHash [32]byte
+	hasAPIToken  bool
 }
 
 type alertKey struct {
@@ -153,7 +172,57 @@ func (c *Collector) AddStringReadFailures(n uint64) {
 	}
 }
 
-// Handler returns an http.Handler serving /metrics, /healthz, /readyz, /api/v1/alerts, and /.
+// SetAPIAuth configures authentication mode and Bearer token for /api/* and the console.
+func (c *Collector) SetAPIAuth(mode APIMode, token string) {
+	c.authMu.Lock()
+	c.apiMode = mode
+	if token != "" {
+		c.apiTokenHash = sha256.Sum256([]byte(token))
+		c.hasAPIToken = true
+	} else {
+		c.apiTokenHash = [32]byte{}
+		c.hasAPIToken = false
+	}
+	c.authMu.Unlock()
+}
+
+// IsLoopbackAddr reports whether addr (host:port) binds exclusively to a loopback address.
+func IsLoopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func (c *Collector) authorize(r *http.Request) bool {
+	c.authMu.RLock()
+	has := c.hasAPIToken
+	want := c.apiTokenHash
+	c.authMu.RUnlock()
+	if !has {
+		return false
+	}
+	auth := r.Header.Get("Authorization")
+	if !strings.HasPrefix(auth, "Bearer ") {
+		return false
+	}
+	given := strings.TrimPrefix(auth, "Bearer ")
+	if given == "" {
+		return false
+	}
+	givenSum := sha256.Sum256([]byte(given))
+	return subtle.ConstantTimeCompare(givenSum[:], want[:]) == 1
+}
+
+// Handler returns an http.Handler serving /metrics, /healthz, /readyz, /api/v1/alerts, /console.js, and /.
 func (c *Collector) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/metrics", c.handleMetrics)
@@ -166,17 +235,77 @@ func (c *Collector) Handler() http.Handler {
 		_, _ = w.Write([]byte("ready\n"))
 	})
 	mux.HandleFunc("/api/v1/alerts", c.handleAlerts)
+	mux.HandleFunc("/console.js", c.handleConsoleJS)
 	mux.HandleFunc("/", c.handleConsole)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		c.extraHandlersMu.RLock()
-		h, ok := c.extraHandlers[r.URL.Path]
-		c.extraHandlersMu.RUnlock()
-		if ok {
+		p := r.URL.Path
+
+		// 1. Always open observability/probe endpoints.
+		if p == "/metrics" || p == "/healthz" || p == "/readyz" {
+			mux.ServeHTTP(w, r)
+			return
+		}
+
+		// 2. Peer route: fleet gossip does its own HMAC auth.
+		if p == "/api/v1/fleet/gossip" {
+			c.extraHandlersMu.RLock()
+			h, ok := c.extraHandlers[p]
+			c.extraHandlersMu.RUnlock()
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("X-Content-Type-Options", "nosniff")
 			h(w, r)
 			return
 		}
-		mux.ServeHTTP(w, r)
+
+		c.authMu.RLock()
+		mode := c.apiMode
+		c.authMu.RUnlock()
+
+		// 3. Static console assets.
+		if p == "/" || p == "/console.js" {
+			if mode == APIDisabled {
+				http.NotFound(w, r)
+				return
+			}
+			mux.ServeHTTP(w, r)
+			return
+		}
+
+		// 4. Operator API endpoints.
+		if strings.HasPrefix(p, "/api/") {
+			switch mode {
+			case APIDisabled:
+				http.NotFound(w, r)
+				return
+			case APIToken:
+				if !c.authorize(r) {
+					w.Header().Set("WWW-Authenticate", "Bearer")
+					http.Error(w, "unauthorized", http.StatusUnauthorized)
+					return
+				}
+			}
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			c.extraHandlersMu.RLock()
+			h, ok := c.extraHandlers[p]
+			c.extraHandlersMu.RUnlock()
+			if ok {
+				h(w, r)
+				return
+			}
+			if p == "/api/v1/alerts" {
+				mux.ServeHTTP(w, r)
+				return
+			}
+			http.NotFound(w, r)
+			return
+		}
+
+		// 5. Reject unknown paths.
+		http.NotFound(w, r)
 	})
 }
 
@@ -188,7 +317,9 @@ func (c *Collector) ListenAndServe(addr string) *http.Server {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	go func() {
-		_ = srv.ListenAndServe()
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			fmt.Fprintf(os.Stderr, "kguard: metrics server on %s failed: %v\n", addr, err)
+		}
 	}()
 	return srv
 }
@@ -198,6 +329,7 @@ func (c *Collector) handleAlerts(w http.ResponseWriter, r *http.Request) {
 	out := make([]AlertRecord, len(c.recentAlerts))
 	copy(out, c.recentAlerts)
 	c.mu.RUnlock()
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(out)
 }
@@ -301,9 +433,24 @@ func (c *Collector) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(sb.String()))
 }
 
+const consoleCSP = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+
+func setConsoleSecurityHeaders(w http.ResponseWriter) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Security-Policy", consoleCSP)
+}
+
 func (c *Collector) handleConsole(w http.ResponseWriter, r *http.Request) {
+	setConsoleSecurityHeaders(w)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write([]byte(consoleHTML))
+}
+
+func (c *Collector) handleConsoleJS(w http.ResponseWriter, r *http.Request) {
+	setConsoleSecurityHeaders(w)
+	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	_, _ = w.Write([]byte(consoleJS))
 }
 
 const consoleHTML = `<!doctype html>
@@ -326,41 +473,119 @@ pre { background:#0b1120; padding:10px; border-radius:6px; overflow:auto; font-s
 </head>
 <body>
 <h1>kguard Runtime Console</h1>
-<p class="sub">Real-time eBPF Alerts · <a href="/metrics" style="color:#38bdf8">/metrics</a> · <a href="/api/v1/fleet" style="color:#38bdf8">/api/v1/fleet</a></p>
+<p class="sub">Real-time eBPF Alerts · <a href="/metrics" style="color:#38bdf8">/metrics</a></p>
 <div id="alerts">Loading alerts...</div>
-<script>
-async function load() {
-  const res = await fetch('/api/v1/alerts');
-  const data = await res.json();
-  const root = document.getElementById('alerts');
-  if (!data || data.length === 0) { root.innerHTML = '<p>No alerts fired yet.</p>'; return; }
-  root.innerHTML = data.slice().reverse().map(function(a, idx) {
-    return '<div class="card sev-' + a.severity + '">' +
-      '<strong>[' + a.severity.toUpperCase() + '] ' + a.rule + '</strong>' +
-      (a.mitre ? ' · <code>' + a.mitre + '</code>' : '') +
-      ' · pid=' + a.pid + ' comm=' + a.comm + ' user=' + (a.username || '-') + ' file=' + (a.filename || '-') +
-      '<div style="margin-top:8px;">' +
-        '<button onclick="why(' + idx + ')">Why did this fire?</button> ' +
-        '<button onclick="blast(' + a.pid + ',' + idx + ')">Blast radius</button>' +
-      '</div>' +
-      '<div id="detail-' + idx + '" style="display:none;margin-top:8px;"></div>' +
-    '</div>';
-  }).join('');
-  window._alerts = data.slice().reverse();
-}
-function why(idx) {
-  const el = document.getElementById('detail-' + idx);
-  const a = window._alerts[idx];
-  el.style.display = 'block';
-  el.innerHTML = '<pre>' + (a.explanation || a.description || 'Rule matched kernel event.') + '</pre>';
-}
-async function blast(pid, idx) {
-  const el = document.getElementById('detail-' + idx);
-  el.style.display = 'block';
-  const r = await fetch('/api/v1/blast-radius?pid=' + pid);
-  el.innerHTML = '<pre>' + await r.text() + '</pre>';
-}
-load(); setInterval(load, 5000);
-</script>
+<script src="/console.js"></script>
 </body>
 </html>`
+
+const consoleJS = `function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+var sevAllow={critical:1,high:1,medium:1,low:1};
+function apiFetch(url){
+  var tok=sessionStorage.getItem('kguardToken')||'';
+  var opts=tok?{headers:{'Authorization':'Bearer '+tok}}:{};
+  return fetch(url,opts);
+}
+function renderAuthPrompt(root){
+  root.textContent='';
+  var p=document.createElement('p');
+  p.textContent='API token required to view alerts: ';
+  var inp=document.createElement('input');
+  inp.type='password';
+  inp.placeholder='Bearer token';
+  inp.style.marginRight='8px';
+  var btn=document.createElement('button');
+  btn.textContent='Save';
+  btn.addEventListener('click',function(){
+    sessionStorage.setItem('kguardToken',inp.value.trim());
+    load();
+  });
+  p.appendChild(inp);
+  p.appendChild(btn);
+  root.appendChild(p);
+}
+async function load(){
+  var root=document.getElementById('alerts');
+  var res=await apiFetch('/api/v1/alerts');
+  if(res.status===401){renderAuthPrompt(root);return;}
+  if(!res.ok){root.textContent='Error loading alerts: HTTP '+res.status;return;}
+  var data=await res.json();
+  if(!data||data.length===0){
+    root.textContent='';
+    var empty=document.createElement('p');
+    empty.textContent='No alerts fired yet.';
+    root.appendChild(empty);
+    return;
+  }
+  var list=data.slice().reverse();
+  window._alerts=list;
+  root.textContent='';
+  for(var i=0;i<list.length;i++){
+    var a=list[i];
+    var sev=sevAllow[a.severity]?a.severity:'low';
+    var pid=Number(a.pid)|0;
+    var card=document.createElement('div');
+    card.className='card sev-'+sev;
+    var title=document.createElement('strong');
+    title.textContent='['+sev.toUpperCase()+'] '+String(a.rule||'');
+    card.appendChild(title);
+    if(a.mitre){
+      card.appendChild(document.createTextNode(' · '));
+      var code=document.createElement('code');
+      code.textContent=String(a.mitre);
+      card.appendChild(code);
+    }
+    card.appendChild(document.createTextNode(' · pid='+pid+' comm='+String(a.comm||'')+' user='+String(a.username||'-')+' file='+String(a.filename||'-')));
+    var actions=document.createElement('div');
+    actions.style.marginTop='8px';
+    var bWhy=document.createElement('button');
+    bWhy.textContent='Why did this fire?';
+    bWhy.setAttribute('data-act','why');
+    bWhy.setAttribute('data-idx',String(i));
+    var bBlast=document.createElement('button');
+    bBlast.textContent='Blast radius';
+    bBlast.setAttribute('data-act','blast');
+    bBlast.setAttribute('data-idx',String(i));
+    bBlast.style.marginLeft='6px';
+    actions.appendChild(bWhy);
+    actions.appendChild(bBlast);
+    card.appendChild(actions);
+    var detail=document.createElement('div');
+    detail.id='detail-'+i;
+    detail.style.display='none';
+    detail.style.marginTop='8px';
+    card.appendChild(detail);
+    root.appendChild(card);
+  }
+}
+function showPre(el,text){
+  el.style.display='block';
+  el.textContent='';
+  var pre=document.createElement('pre');
+  pre.textContent=text;
+  el.appendChild(pre);
+}
+function why(idx){
+  var el=document.getElementById('detail-'+idx);
+  var a=window._alerts&&window._alerts[idx];
+  if(!el||!a)return;
+  showPre(el,a.explanation||a.description||'Rule matched kernel event.');
+}
+async function blast(pid,idx){
+  var el=document.getElementById('detail-'+idx);
+  if(!el)return;
+  var r=await apiFetch('/api/v1/blast-radius?pid='+(Number(pid)|0));
+  if(r.status===401){renderAuthPrompt(document.getElementById('alerts'));return;}
+  showPre(el,await r.text());
+}
+document.getElementById('alerts').addEventListener('click',function(ev){
+  var btn=ev.target;
+  if(!btn||!btn.getAttribute)return;
+  var act=btn.getAttribute('data-act');
+  if(!act)return;
+  var idx=Number(btn.getAttribute('data-idx'))|0;
+  var a=window._alerts&&window._alerts[idx];
+  if(!a)return;
+  if(act==='why'){why(idx);}else if(act==='blast'){blast(a.pid,idx);}
+});
+load();setInterval(load,5000);`

@@ -81,9 +81,12 @@ code execution **inside the kguard pod/process** can:
 1. **Minimise the attack surface of the agent itself.** The runtime image is
    `gcr.io/distroless/static-debian12` — no shell, no package manager, no libc
    (`Dockerfile`). There is no interactive foothold inside the container.
-2. **No inbound control plane.** The agent exposes only read-only `/metrics`
-   and optional OTLP *egress*. It accepts no commands over the network; config
-   arrives only via the Kubernetes API (RBAC-gated CRDs) or local files.
+2. **Authenticated inbound API.** The agent serves `/metrics`, `/healthz`, and
+   `/readyz` unauthenticated. It serves `/api/v1/*` and the console only with
+   `--api-token-file`, or on a loopback address. Fleet gossip requires
+   `--fleet-key-file` (HMAC-SHA256, header `X-Kguard-Signature`), and gossip
+   records are bounded (self-ID skip, 1024-node cap, 5-minute future-timestamp
+   limit). Config arrives via the Kubernetes API (RBAC-gated CRDs) or local files.
 3. **Narrow RBAC.** The ClusterRole is read-only on pods/nodes/namespaces/
    configmaps and the kguard CRDs, plus `status` patch on `kguardagents`
    (`deploy/helm/kguard/templates/rbac.yaml`). A stolen ServiceAccount token
@@ -137,7 +140,7 @@ cluster-write credentials and no secrets:
 - It stores no long-lived credentials on disk; webhook/OTLP endpoints are the
   only outbound targets and their secrets should be mounted read-only and
   redacted from logs/metrics (see §7).
-- It has **no inbound RPC** an attacker could ride.
+- Its only inbound write path is fleet gossip, which is HMAC-authenticated and bounded (see §3 item 2).
 
 The realistic lateral path is the generic one for *any* privileged host
 DaemonSet: `CAP_BPF`/root on the node → node compromise → whatever that node's

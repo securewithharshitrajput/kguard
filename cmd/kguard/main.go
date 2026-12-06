@@ -97,7 +97,9 @@ func runCmd(args []string) {
 	webhook := fs.String("webhook", "", "POST alerts to this URL (Slack-compatible)")
 	alertsOnly := fs.Bool("alerts-only", false, "only print alerts to console, not every event")
 	noHash := fs.Bool("no-hash", false, "do not SHA-256 executables (lower overhead)")
-	metricsAddr := fs.String("metrics-addr", ":9090", "listen address for Prometheus /metrics and UI (empty disables)")
+	metricsAddr := fs.String("metrics-addr", "127.0.0.1:9090", "listen address for Prometheus /metrics, /api/*, and console (empty disables; non-loopback requires --api-token-file)")
+	apiTokenFile := fs.String("api-token-file", "", "path to file containing Bearer token (>=32 chars) for /api/* and console")
+	fleetKeyFile := fs.String("fleet-key-file", "", "path to file containing shared HMAC key (>=32 chars) for fleet gossip")
 	otlpEndpoint := fs.String("otlp-endpoint", "", "OTLP/HTTP endpoint (e.g. http://localhost:4318)")
 	openAll := fs.Bool("open-all", false, "stream all openat events when not under backpressure")
 	pinMaps := fs.String("pin-maps", "", "optional bpffs directory to pin kguard maps (e.g. /sys/fs/bpf/kguard)")
@@ -109,6 +111,14 @@ func runCmd(args []string) {
 	k8sWatch := fs.Bool("k8s-watch", false, "watch KguardRule CRDs in-cluster and hot-reload rules")
 	proctreeMax := fs.Int("proctree-max", proctree.DefaultMaxEntries, "max processes tracked in LRU process tree")
 	_ = fs.Parse(args)
+
+	var apiToken, fleetKey string
+	if *apiTokenFile != "" {
+		apiToken = readSecretFile(*apiTokenFile, "api token")
+	}
+	if *fleetKeyFile != "" {
+		fleetKey = readSecretFile(*fleetKeyFile, "fleet key")
+	}
 
 	paths := splitCSV(*rulesPaths)
 	ruleSet, err := rules.Load(paths...)
@@ -200,7 +210,21 @@ func runCmd(args []string) {
 	stopCh := make(chan struct{})
 	defer close(stopCh)
 
+	if fleetKey != "" {
+		fleetState.SetGossipKey([]byte(fleetKey))
+	}
+
 	if *metricsAddr != "" {
+		switch {
+		case apiToken != "":
+			met.SetAPIAuth(metrics.APIToken, apiToken)
+		case metrics.IsLoopbackAddr(*metricsAddr):
+			met.SetAPIAuth(metrics.APIOpen, "")
+		default:
+			met.SetAPIAuth(metrics.APIDisabled, "")
+			fmt.Fprintf(os.Stderr, "kguard: warning: --metrics-addr %s is not loopback and --api-token-file is not set; /api/* and the console are disabled (/metrics, /healthz, /readyz stay open)\n", *metricsAddr)
+		}
+
 		met.RegisterHandler("/api/v1/blast-radius", func(w http.ResponseWriter, r *http.Request) {
 			pidStr := r.URL.Query().Get("pid")
 			pid64, err := strconv.ParseUint(pidStr, 10, 32)
@@ -213,7 +237,11 @@ func runCmd(args []string) {
 			_ = json.NewEncoder(w).Encode(rep)
 		})
 		met.RegisterHandler("/api/v1/fleet", fleetState.HandleSummary)
-		met.RegisterHandler("/api/v1/fleet/gossip", fleetState.HandleGossip)
+		if fleetKey != "" || metrics.IsLoopbackAddr(*metricsAddr) {
+			met.RegisterHandler("/api/v1/fleet/gossip", fleetState.HandleGossip)
+		} else {
+			fmt.Fprintf(os.Stderr, "kguard: warning: /api/v1/fleet/gossip disabled on non-loopback --metrics-addr %s without --fleet-key-file\n", *metricsAddr)
+		}
 		met.RegisterHandler("/api/v1/fleet/witness", fleetState.HandleWitness)
 		srv := met.ListenAndServe(*metricsAddr)
 		defer func() {
@@ -225,7 +253,11 @@ func runCmd(args []string) {
 	}
 
 	if peers := splitCSV(*fleetPeers); len(peers) > 0 {
-		fleetState.StartGossipLoop(peers, 10*time.Second, stopCh)
+		if fleetKey == "" {
+			fmt.Fprintln(os.Stderr, "kguard: warning: --fleet-peers ignored: --fleet-key-file is required for gossip")
+		} else {
+			fleetState.StartGossipLoop(peers, 10*time.Second, stopCh)
+		}
 	}
 
 	if *k8sWatch {
@@ -531,6 +563,18 @@ func splitCSV(s string) []string {
 		}
 	}
 	return out
+}
+
+func readSecretFile(path, label string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		fatal("reading %s %s: %v", label, path, err)
+	}
+	s := strings.TrimSpace(string(b))
+	if len(s) < 32 {
+		fatal("%s in %s is shorter than 32 characters", label, path)
+	}
+	return s
 }
 
 func fatal(format string, a ...any) {
