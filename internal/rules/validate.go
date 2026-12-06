@@ -51,7 +51,7 @@ var (
 		"fsconfig": true, "chdir": true, "module_load": true, "unlink": true,
 	}
 	argsEvents = map[string]bool{"exec": true, "mount": true, "module_load": true}
-	opEvents   = map[string]bool{"ptrace": true, "priv": true, "bpf": true, "io_uring": true, "fsconfig": true, "module_load": true, "namespace": true}
+	opEvents   = map[string]bool{"ptrace": true, "priv": true, "bpf": true, "io_uring": true, "fsconfig": true, "module_load": true, "namespace": true, "socket": true}
 )
 
 // Validate checks every rule for structural errors, DSL scoping mismatches,
@@ -317,11 +317,11 @@ func validateMatchSpec(ruleID, prefix string, m *MatchSpec, rep *ValidationRepor
 		}
 	}
 
-	if len(m.NotExe) > 0 && ev != "unlink" {
+	if len(m.NotExe) > 0 && ev != "unlink" && ev != "socket" {
 		rep.Errors = append(rep.Errors, ValidationIssue{
 			RuleID:  ruleID,
 			Field:   prefix + ".not_exe",
-			Message: fmt.Sprintf("not_exe is invalid on event=%q (only valid for unlink)", ev),
+			Message: fmt.Sprintf("not_exe is invalid on event=%q (only valid for unlink/socket)", ev),
 		})
 	}
 	for _, p := range m.NotExe {

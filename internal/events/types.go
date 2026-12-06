@@ -31,7 +31,8 @@ const (
 	KindModuleLoad   Kind = 14
 	KindUnlink       Kind = 15
 	KindNamespace    Kind = 16
-	KindTelemetryGap Kind = 17 // userspace-synthesized when ringbuf drops events
+	KindSocket       Kind = 17
+	KindTelemetryGap Kind = 18 // userspace-synthesized when ringbuf drops events
 )
 
 var kindNames = map[Kind]string{
@@ -51,6 +52,7 @@ var kindNames = map[Kind]string{
 	KindModuleLoad:   "module_load",
 	KindUnlink:       "unlink",
 	KindNamespace:    "namespace",
+	KindSocket:       "socket",
 	KindTelemetryGap: "telemetry_gap",
 }
 
@@ -132,6 +134,10 @@ const (
 
 	nsOpSetns   uint8 = 1
 	nsOpUnshare uint8 = 2
+
+	unlinkOpUnlinkat uint8 = 1
+	unlinkOpUnlink   uint8 = 2
+	unlinkOpRmdir    uint8 = 3
 )
 
 // rawEvent matches `struct event` in bpf/common.h byte for byte (2512 bytes).
@@ -306,6 +312,20 @@ func resolveOp(kind Kind, subKind uint8, flags uint64) string {
 		case nsOpUnshare:
 			return "unshare"
 		}
+	case KindUnlink:
+		switch subKind {
+		case unlinkOpUnlinkat:
+			return "unlinkat"
+		case unlinkOpUnlink:
+			return "unlink"
+		case unlinkOpRmdir:
+			return "rmdir"
+		}
+	case KindSocket:
+		if subKind == 38 {
+			return "af_alg"
+		}
+		return fmt.Sprintf("family_%d", subKind)
 	}
 	return ""
 }

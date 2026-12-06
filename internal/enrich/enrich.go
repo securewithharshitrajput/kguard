@@ -98,7 +98,7 @@ func (en *Enricher) Apply(e *events.Event) {
 		e.ExeSHA256 = en.hashFile(e.Filename)
 	}
 
-	if e.Kind == events.KindUnlink && e.Exe == "" && e.Pid > 0 {
+	if (e.Kind == events.KindUnlink || e.Kind == events.KindSocket) && e.Exe == "" && e.Pid > 0 {
 		e.Exe = en.exePath(e.Pid)
 	}
 

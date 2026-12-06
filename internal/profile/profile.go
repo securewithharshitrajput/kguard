@@ -147,11 +147,20 @@ func (o *Observer) Record(e *events.Event) {
 			b.Syscalls[e.Op] = true
 		}
 	case events.KindUnlink:
-		b.Syscalls["unlinkat"] = true
+		switch e.Op {
+		case "unlink":
+			b.Syscalls["unlink"] = true
+		case "rmdir":
+			b.Syscalls["rmdir"] = true
+		default:
+			b.Syscalls["unlinkat"] = true
+		}
 	case events.KindNamespace:
 		if e.Op != "" {
 			b.Syscalls[e.Op] = true
 		}
+	case events.KindSocket:
+		b.Syscalls["socket"] = true
 	}
 }
 

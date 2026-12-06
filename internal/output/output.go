@@ -304,6 +304,9 @@ func formatEvent(e *events.Event) string {
 	case events.KindNamespace:
 		return fmt.Sprintf("%sNS%s    pid=%d comm=%s op=%s flags=0x%x",
 			colYellow, colReset, e.Pid, e.Comm, e.Op, e.Flags)
+	case events.KindSocket:
+		return fmt.Sprintf("%sSOCK%s  pid=%d comm=%s op=%s type=%d",
+			colYellow, colReset, e.Pid, e.Comm, e.Op, e.Flags)
 	case events.KindTelemetryGap:
 		return fmt.Sprintf("%sGAP%s   dropped=%d events",
 			colRed, colReset, e.DroppedCount)

@@ -98,10 +98,14 @@ const (
 	kguardProgHandleOpenat2         = "handle_openat2"
 	kguardProgHandleProcessVmReadv  = "handle_process_vm_readv"
 	kguardProgHandlePtrace          = "handle_ptrace"
+	kguardProgHandleRmdir           = "handle_rmdir"
 	kguardProgHandleSetgid          = "handle_setgid"
 	kguardProgHandleSetns           = "handle_setns"
 	kguardProgHandleSetuid          = "handle_setuid"
+	kguardProgHandleSockCreate      = "handle_sock_create"
+	kguardProgHandleSocketTp        = "handle_socket_tp"
 	kguardProgHandleUmount          = "handle_umount"
+	kguardProgHandleUnlink          = "handle_unlink"
 	kguardProgHandleUnlinkat        = "handle_unlinkat"
 	kguardProgHandleUnshare         = "handle_unshare"
 )
@@ -166,10 +170,14 @@ type kguardProgramSpecs struct {
 	HandleOpenat2         *ebpf.ProgramSpec `ebpf:"handle_openat2"`
 	HandleProcessVmReadv  *ebpf.ProgramSpec `ebpf:"handle_process_vm_readv"`
 	HandlePtrace          *ebpf.ProgramSpec `ebpf:"handle_ptrace"`
+	HandleRmdir           *ebpf.ProgramSpec `ebpf:"handle_rmdir"`
 	HandleSetgid          *ebpf.ProgramSpec `ebpf:"handle_setgid"`
 	HandleSetns           *ebpf.ProgramSpec `ebpf:"handle_setns"`
 	HandleSetuid          *ebpf.ProgramSpec `ebpf:"handle_setuid"`
+	HandleSockCreate      *ebpf.ProgramSpec `ebpf:"handle_sock_create"`
+	HandleSocketTp        *ebpf.ProgramSpec `ebpf:"handle_socket_tp"`
 	HandleUmount          *ebpf.ProgramSpec `ebpf:"handle_umount"`
+	HandleUnlink          *ebpf.ProgramSpec `ebpf:"handle_unlink"`
 	HandleUnlinkat        *ebpf.ProgramSpec `ebpf:"handle_unlinkat"`
 	HandleUnshare         *ebpf.ProgramSpec `ebpf:"handle_unshare"`
 }
@@ -265,10 +273,14 @@ type kguardPrograms struct {
 	HandleOpenat2         *ebpf.Program `ebpf:"handle_openat2"`
 	HandleProcessVmReadv  *ebpf.Program `ebpf:"handle_process_vm_readv"`
 	HandlePtrace          *ebpf.Program `ebpf:"handle_ptrace"`
+	HandleRmdir           *ebpf.Program `ebpf:"handle_rmdir"`
 	HandleSetgid          *ebpf.Program `ebpf:"handle_setgid"`
 	HandleSetns           *ebpf.Program `ebpf:"handle_setns"`
 	HandleSetuid          *ebpf.Program `ebpf:"handle_setuid"`
+	HandleSockCreate      *ebpf.Program `ebpf:"handle_sock_create"`
+	HandleSocketTp        *ebpf.Program `ebpf:"handle_socket_tp"`
 	HandleUmount          *ebpf.Program `ebpf:"handle_umount"`
+	HandleUnlink          *ebpf.Program `ebpf:"handle_unlink"`
 	HandleUnlinkat        *ebpf.Program `ebpf:"handle_unlinkat"`
 	HandleUnshare         *ebpf.Program `ebpf:"handle_unshare"`
 }
@@ -293,10 +305,14 @@ func (p *kguardPrograms) Close() error {
 		p.HandleOpenat2,
 		p.HandleProcessVmReadv,
 		p.HandlePtrace,
+		p.HandleRmdir,
 		p.HandleSetgid,
 		p.HandleSetns,
 		p.HandleSetuid,
+		p.HandleSockCreate,
+		p.HandleSocketTp,
 		p.HandleUmount,
+		p.HandleUnlink,
 		p.HandleUnlinkat,
 		p.HandleUnshare,
 	)

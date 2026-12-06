@@ -70,6 +70,8 @@ func ExplainAlert(r rules.Rule, e *events.Event, g *provenance.Graph) string {
 		parts = append(parts, fmt.Sprintf("%s unlinked path %q.", who, e.Filename))
 	case events.KindNamespace:
 		parts = append(parts, fmt.Sprintf("%s invoked %s with flags=0x%x.", who, e.Op, e.Flags))
+	case events.KindSocket:
+		parts = append(parts, fmt.Sprintf("%s created a %s socket (type=%d).", who, e.Op, e.Flags))
 	default:
 		parts = append(parts, fmt.Sprintf("%s emitted %s event.", who, e.Kind.String()))
 	}

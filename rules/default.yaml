@@ -77,7 +77,7 @@ rules:
       event: file
       file_prefix: [/etc/shadow]
       # comm allowlists are spoofable and will be replaced by kernel exe-path allowlists in a later batch
-      not_comm: [sudo, su, passwd, unix_chkpwd, chage, chsh, chfn, sshd, sshd-session, login, chpasswd, useradd, usermod, userdel, groupadd, groupmod, groupdel, pwck, grpck, vipw, cron, crond, atd, polkitd, sssd_be]
+      not_comm: [sudo, su, passwd, unix_chkpwd, chage, chsh, chfn, sshd, sshd-session, login, chpasswd, useradd, usermod, userdel, groupadd, groupmod, groupdel, pwck, grpck, vipw, cron, crond, atd, polkitd, sssd_be, systemd-userwor, systemd-userdbd]
 
   - id: modify-authorized-keys
     description: A process opened an SSH authorized_keys file for writing (possible backdoor).
@@ -162,6 +162,25 @@ rules:
       target_uid: 0
       min_uid: 1000
       not_comm: [sudo, su, passwd, pkexec, newgrp, unix_chkpwd, sshd, sshd-session]
+
+  - id: af-alg-socket-unprivileged
+    description: A non-root host process created an AF_ALG kernel-crypto socket. AF_ALG is the entry point of the CVE-2026-31431 ("Copy Fail") page-cache write exploit; legitimate users (iwd, cryptsetup, strongSwan) normally run as root.
+    severity: high
+    mitre: T1068
+    match:
+      event: socket
+      op: [af_alg]
+      min_uid: 1
+      container_only: false
+
+  - id: af-alg-socket-in-container
+    description: A containerized process created an AF_ALG kernel-crypto socket (CVE-2026-31431 "Copy Fail" entry point); containers rarely need the kernel crypto API.
+    severity: high
+    mitre: T1068
+    match:
+      event: socket
+      op: [af_alg]
+      container_only: true
 
   - id: bpf-syscall-activity
     description: External process invoked bpf() syscall (load/attach/detach/pin).
@@ -399,7 +418,7 @@ rules:
         event: unlink
         # comm allowlists are spoofable; move to exe paths in the kernel batch
         not_comm: [go, compile, link, gcc, ld, cargo, rustc, dpkg, apt, apt-get, systemd-udevd]
-        not_exe: [/usr/bin/dockerd, /usr/sbin/dockerd, /usr/bin/containerd, /usr/local/bin/containerd, /usr/bin/containerd-shim-runc-v2, /usr/local/bin/containerd-shim-runc-v2, /usr/bin/runc, /usr/sbin/runc, /usr/local/sbin/runc, /usr/bin/crun, /usr/bin/podman, /usr/bin/conmon]
+        not_exe: [/usr/bin/dockerd, /usr/sbin/dockerd, /usr/bin/containerd, /usr/local/bin/containerd, /usr/bin/containerd-shim-runc-v2, /usr/local/bin/containerd-shim-runc-v2, /usr/bin/runc, /usr/sbin/runc, /usr/local/sbin/runc, /usr/bin/crun, /usr/bin/podman, /usr/bin/conmon, /usr/bin/rpm, /usr/bin/dnf5, /usr/bin/systemd-tmpfiles, /usr/lib/systemd/systemd-journald, /usr/libexec/packagekitd, /usr/bin/flatpak, /usr/libexec/flatpak-system-helper, /usr/lib/snapd/snapd]
 
   - id: namespace-escape-attempt
     description: Containerized process invoked setns or unshare with mount, PID, or network namespace flags.

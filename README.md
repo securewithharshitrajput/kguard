@@ -27,12 +27,13 @@
 > [!WARNING]
 > **Pre-release. Linux only. Detects but does not block by itself. If an
 > attacker controls the kernel, kguard cannot win. NOT hooked (invisible):
-> AF_ALG crypto sockets (the CVE-2026-31431 "Copy Fail" primitive); the legacy
-> `unlink`/`rename` syscalls that glibc uses on x86_64 (e.g. Python `os.remove`);
-> `SCM_RIGHTS` fd passing; `symlinkat`/`renameat2` (the CVE-2025-31133 runc race);
-> IPv6 and UDP; `userfaultfd`, `kexec_load`, `keyctl`. `io_uring` use is detected
-> at the syscall level, but files opened through the ring are not seen. Processes
-> in `hostPID` containers are reported as host processes. No external security audit.**
+> AF_ALG `bind`/`splice` follow-up calls (AF_ALG socket creation is hooked via
+> `fentry/__sock_create`, fallback `sys_enter_socket`); legacy `rename`/`renameat2`
+> syscalls (legacy `unlink` and `rmdir` are hooked); `SCM_RIGHTS` fd passing;
+> `symlinkat` (the CVE-2025-31133 runc race); IPv6 and UDP; `userfaultfd`,
+> `kexec_load`, `keyctl`. `io_uring` use is detected at the syscall level, but
+> files opened through the ring are not seen. Processes in `hostPID` containers
+> are reported as host processes. No external security audit.**
 
 > **Tested on live kernels (`7.3.4` Fedora; `6.8.0-1008-aws`, `7.0.0-1018-aws` & `7.0.0-1021-aws` Ubuntu 24.04) and live Kubernetes (`kind`).** Every
 > code-level claim builds and passes tests from a clean checkout
@@ -65,11 +66,19 @@
 > recorded as telemetry). Round 5's **60-minute** load-spike run (`11,402` events, no
 > container starts) and Round 6's **60-minute** mixed load run including
 > `docker run --rm busybox echo hello` ×10 (`16,970` events) both produced **0 alerts**
-> (`0/60min` FPR, measured with a comm-name exclusion that Batch 1 replaces; to be re-run). Round 6 ran a self-written CVE-2026-31431 simulation (patched kernel; the AF_ALG
-> primitive produced no events, `io-uring-activity` fired only because the simulation
-> used io_uring), a CVE-2025-31133 symlink race (0 alerts) and 10 Atomic Red Team
-> Linux techniques (7 detected). Clone-to-first-alert **96s**. Multi-arch `amd64`+`arm64` image built; Trivy found
-> **0 CRITICAL** CVEs in the scanned image. See
+> (`0/60min` FPR, measured with a comm-name exclusion that Batch 1 replaces; to be re-run). Round 6 ran a self-written CVE-2026-31431 simulation (patched kernel; before the
+> AF_ALG socket hook was added, the AF_ALG primitive produced no events and
+> `io-uring-activity` fired only because the simulation used io_uring), a
+> CVE-2025-31133 symlink race (0 alerts) and 10 Atomic Red Team Linux techniques
+> (7 detected). Clone-to-first-alert **96s**. Multi-arch `amd64`+`arm64` image built; Trivy found
+> **0 CRITICAL** CVEs in the scanned image.
+>
+> **Fedora 44 live verification (kernel `7.3.6`):** post-Round-6 hooks verified live
+> with **0 false-positive alerts in a seconds-long smoke run (not an FPR measurement; the first run found 2 false-positive rules — read-etc-shadow on systemd-userwork, interpreter-exec-from-tmp on `python3 -` — both fixed before the re-run)** — **150/150** legacy `unlink` events from `python3`,
+> **1** `rmdir`, `Exe=/usr/bin/python3.14` on **150/150**, **mass-file-deletion** ×1,
+> socket hook `fentry/__sock_create` attached with **AF_ALG** socket event ×1 and
+> **af-alg-socket-unprivileged** ×1 (`IORING_OP_SOCKET` covered by design via
+> `fentry/__sock_create`, not exercised live). See
 > **[docs/evidence/real-kernel-aws-2026-12-04.md](docs/evidence/real-kernel-aws-2026-12-04.md)**,
 > **[docs/evidence/real-kernel-aws-2026-12-05.md](docs/evidence/real-kernel-aws-2026-12-05.md)**,
 > **[docs/evidence/real-kernel-aws-2026-12-06.md](docs/evidence/real-kernel-aws-2026-12-06.md)**,
@@ -100,7 +109,7 @@ kguard sits inside the **Linux kernel** via [eBPF](https://ebpf.io/) CO-RE (Comp
 
 ## Highlights
 
-- **Broad kernel syscall coverage:** `sched_process_exec` (2048-byte argv), `sched_process_exit`, `tcp_connect`, `inet_csk_accept`, `openat`/`openat2` (`fexit/do_sys_openat2` across all CPUs), `mount`/`umount`, `ptrace`/`process_vm_readv`, `setuid`/`setgid`/`capset`, `bpf()`, `io_uring_{setup,enter,register}`, `fsconfig`, `chdir`, `init_module`/`finit_module`, `unlinkat`, and `setns`/`unshare` *(24 eBPF CO-RE programs with per-CPU tracepoint attachment across all online CPUs; see [docs/KERNEL_COVERAGE.md](docs/KERNEL_COVERAGE.md) for audited gaps)*.
+- **Broad kernel syscall coverage:** `sched_process_exec` (2048-byte argv), `sched_process_exit`, `tcp_connect`, `inet_csk_accept`, `openat`/`openat2` (`fexit/do_sys_openat2` across all CPUs), `mount`/`umount`, `ptrace`/`process_vm_readv`, `setuid`/`setgid`/`capset`, `bpf()`, `io_uring_{setup,enter,register}`, `fsconfig`, `chdir`, `init_module`/`finit_module`, `unlinkat`/`unlink`/`rmdir`, `socket` (`fentry/__sock_create` / `sys_enter_socket` for `AF_ALG`), and `setns`/`unshare` *(28 eBPF CO-RE programs — 26 active hooks + 2 fallbacks — with per-CPU tracepoint attachment across all online CPUs; see [docs/KERNEL_COVERAGE.md](docs/KERNEL_COVERAGE.md) for audited gaps)*.
 - **Explicit loss accounting & backpressure:** Counts kernel-side loss instead of hiding it — tracks per-CPU ring-buffer drops, `bpf_ringbuf_reserve()` NULL failures (`kguard_ringbuf_reserve_failures_total`), and `bpf_probe_read_user_str()` negative failures (`kguard_string_read_failures_total`) in `stats_map`, gates pre-ready startup via `initialized_map` (`ALL_HOOKS_READY`), emits `telemetry_gap` alerts, and escalates in-kernel `filter_level` under pressure.
 - **Rule DSL v2 + validator + replay harness:** Supports negation (`not_*`, `not_dst_cidr`), stateful sequences (`A -> B within 30s`), sliding-window thresholds (`distinct dst_port > 10 within 10s`), causal graph patterns, `kguard rules validate` scoping checks, and `kguard rules test --replay` *(proven via 60s native Go fuzzing, adversarial ordering/clock-skew tests, and replay fixtures)*.
 - **Causal provenance graph & blast radius:** Models `process`, `file`, `network_endpoint`, `container`, and `user` nodes to detect multi-hop attack chains and answer `kguard trace --pid <pid>` *(proven via near-miss, reparenting, 200k-event O(1) LRU, and 8-producer `-race` tests)*.

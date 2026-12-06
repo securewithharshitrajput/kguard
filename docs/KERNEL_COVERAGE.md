@@ -2,11 +2,11 @@
 
 > **Honest scope statement.** eBPF telemetry is only as strong as the kernel
 > hooks attached. This document inventories every syscall hook `kguard`
-> attaches in [`bpf/kguard.bpf.c`](../bpf/kguard.bpf.c) (24 eBPF programs) and
+> attaches in [`bpf/kguard.bpf.c`](../bpf/kguard.bpf.c) (28 eBPF programs: 26 active hooks + 2 fallbacks) and
 > documents the exact attack scenarios that remain invisible for unhooked
 > syscalls or SQE-level indirection.
 >
-> _Last audited: 2026-12-05 · Kernel baselines: Fedora 44 (`7.3.x`) & Ubuntu 24.04 (`6.8.0-1008-aws`, `7.0.0-1021-aws`)._
+> _Last audited: 2026-12-06 · Kernel baselines: Fedora 44 (`7.3.6`) & Ubuntu 24.04 (`6.8.0-1008-aws`, `7.0.0-1021-aws`)._
 
 ---
 
@@ -34,17 +34,17 @@
 | `chdir` (`sys_enter_chdir`) | **YES** (tracepoint, all CPUs) | `T1611` | Critical | **YES** (live Docker `/proc/self/fd/3` test on AWS + unit) |
 | `init_module` (`sys_enter_init_module`) | **YES** (tracepoint, all CPUs) | `T1547.006` | Critical | **YES** (unit + live attach) |
 | `finit_module` (`sys_enter_finit_module`) | **YES** (tracepoint, all CPUs) | `T1547.006` | Critical | **YES** (live `sudo insmod nbd.ko.zst` on AWS) |
-| `unlinkat` (`sys_enter_unlinkat`) | **YES** (tracepoint, all CPUs) | `T1070.004` | High | **YES** (live 150-unlink burst on AWS + unit) |
+| `unlinkat` / `unlink` / `rmdir` (`sys_enter_unlinkat`, `sys_enter_unlink`, `sys_enter_rmdir`) | **YES** (tracepoints, all CPUs) | `T1070.004` | High | **YES** (live 150-`unlinkat` burst on AWS + live Fedora `7.3.6`: `150/150` legacy `unlink` events from `python3`, `1` `rmdir`, `Exe=/usr/bin/python3.14` on `150/150`, `mass-file-deletion` ×1, `0` false-positive alerts in a seconds-long smoke run (first run's 2 FP rules fixed) + unit) |
 | `setns` (`sys_enter_setns`) | **YES** (tracepoint, all CPUs) | `T1611` | High | **YES** (unit + live attach) |
 | `unshare` (`sys_enter_unshare`) | **YES** (tracepoint, all CPUs) | `T1611` | High | **YES** (live Docker `unshare -m -p -n` on AWS + unit) |
 | `userfaultfd` | **NO** | `T1068` | Medium | **NO** — **Invisible attack:** kernel heap/race exploits (e.g., dirty pipe/race condition UAFs) using `userfaultfd(2)` to stall `copy_from_user` and win kernel write races without invoking `ptrace`, `setuid`, or watched file opens. |
 | `kexec_load` / `kexec_file_load` | **NO** | `T1601` / `T1542` | High | **NO** — **Invisible attack:** loading a malicious kernel image directly into memory via `kexec_load(2)`/`kexec_file_load(2)` to replace the running kernel on reboot or fast-boot without `init_module` or watched `/boot` file writes. |
 | `keyctl` / `add_key` / `request_key` | **NO** | `T1552.001` / `T1555` | Medium | **NO** — **Invisible attack:** reading or modifying secrets stored in the Linux kernel keyring (`KEYCTL_READ` / `KEYCTL_UPDATE`) without touching `/etc/shadow`, `/proc`, or `ptrace`. |
 | `process_vm_writev` | **NO** | `T1055` | High | **NO** — **Invisible attack:** cross-process memory injection writing shellcode directly into another process's address space via `process_vm_writev(2)` without calling `ptrace` or `process_vm_readv`. |
-| `renameat2` / `unlink` (legacy) | **NO** | `T1070.004` | Medium | **NO** — **Verified gap:** on x86_64 glibc `unlink()` issues the legacy `unlink` syscall (nr 87) and `rename()` the legacy `rename` (nr 82) (`objdump -d /lib64/libc.so.6`), so Python `os.remove`, Perl `unlink` and C `unlink()` deletions never reach `sys_enter_unlinkat`; `mass-file-deletion` only sees `unlinkat` users (coreutils `rm`, `find -delete`, Go). Fix: hook `sys_enter_unlink`/`sys_enter_rmdir`/`sys_enter_rename*`, or the LSM `path_unlink`/`path_rename` hooks, which also cover io_uring. |
+| `rename` / `renameat` / `renameat2` | **NO** | `T1070.004` | Medium | **NO** — legacy `unlink` and `rmdir` are now hooked (`sys_enter_unlink`, `sys_enter_rmdir`) and verified live on Fedora `7.3.6`; `rename` (`nr 82` on x86_64 glibc), `renameat`, and `renameat2` remain unhooked unless LSM `path_rename` is added. |
 | `setresuid` / `setreuid` / `setfsuid` | **NO** | `T1548` | High | **NO** — **Invisible attack:** binaries escalating privileges via `setresuid(0,0,0)` or `setreuid(0,0)` rather than `setuid(0)` bypass `handle_setuid` (`fentry/commit_creds` is not yet hooked). |
 | `sendmsg` / `recvmsg` (`SCM_RIGHTS` FD passing) | **NO** | `T1059` / `T1071` | High | **NO — COVERAGE GAP:** passing socket/file FDs across processes via `SCM_RIGHTS` ancillary data and reusing sockets without re-invoking `connect`/`accept` is invisible (`sys_enter_sendmsg` / `sys_enter_recvmsg` / `scm_fp_list` not hooked). |
-| `socket(AF_ALG)` / `bind` / `splice` (kernel crypto API) | **NO** | `T1068` | Critical | **NO — COVERAGE GAP:** the CVE-2026-31431 ("Copy Fail") page-cache write primitive uses an AF_ALG socket; kguard has no `socket`/LSM `socket_create` hook, so neither plain syscalls nor `IORING_OP_SOCKET` produce any event (Round 6 simulation: 0 events). Fix needs an LSM `socket_create` or `fentry/__sys_socket` hook. |
+| `socket(AF_ALG)` (`fentry/__sock_create` + `sys_enter_socket` fallback; `bind` / `splice` unhooked) | **YES** (`fentry/__sock_create` primary, `sys_enter_socket` fallback; filters `family == AF_ALG`) | `T1068` | Critical | **YES (entry point)** — live on Fedora `7.3.6`: socket hook `fentry/__sock_create` attached, `AF_ALG` socket event ×1, `af-alg-socket-unprivileged` ×1, `0` false-positive alerts in a seconds-long smoke run (first run's 2 FP rules fixed). The `io_uring` `IORING_OP_SOCKET` path is covered by design (`fentry/__sock_create`) but was not exercised in the live test. Follow-up `bind` / `splice` calls remain unhooked. |
 | `symlinkat` / `renameat2` / `open_tree` / `move_mount` | **NO** | `T1611` / `T1070.004` | Critical | **NO — COVERAGE GAP (CVE-2025-31133 TOCTOU class):** symlink/rename races targeting masked paths (`/dev/null`, `/proc/*`) and new-mount-API `open_tree`/`move_mount` operations are invisible (`mount-host-escape` also excludes `runc`/`crun`/`containerd-shim` `mount(2)` calls). |
 
 ---
@@ -65,3 +65,7 @@
    - `cilium/ebpf`'s `link.Tracepoint` opens `perf_event_open(..., pid=-1, cpu=0)`. Confirmed on `7.0.0-1018-aws` that `syscalls/sys_enter_*` tracepoints attached only to CPU 0 silently dropped ~50% of events executing on CPU 1. Fixed in [`internal/loader/tracepoint_allcpus.go`](../internal/loader/tracepoint_allcpus.go) by opening enabled `perf_event` FDs across all online CPUs (`0..N-1`).
 7. **In-kernel `openat` prefix cap (`MAX_FILE_PREFIXES = 16`):**
    - `bpf/common.h` caps `file_prefix_map` at 16 entries; prefixes beyond index 15 are ignored unless `--open-all` is enabled.
+8. **`Exe` resolution for `not_exe` exclusions (userspace `/proc/<pid>/exe`):**
+   - `Exe` for `not_exe` is resolved in userspace via `/proc/<pid>/exe`; a process that exits before its event is processed has an empty `Exe`, so the exclusion does not apply and the alert still fires (fail-safe).
+9. **`io_uring` `IORING_OP_SOCKET` live coverage note:**
+   - The `io_uring` `IORING_OP_SOCKET` path is covered by design (`fentry/__sock_create`) but was not exercised in the live test.

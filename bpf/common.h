@@ -31,6 +31,7 @@ enum event_kind {
     EVENT_MODULE_LOAD = 14,
     EVENT_UNLINK      = 15,
     EVENT_NAMESPACE   = 16,
+    EVENT_SOCKET      = 17,
 };
 
 // Sub-kinds for EVENT_PTRACE, EVENT_PRIV, EVENT_IO_URING, EVENT_MODULE_LOAD, EVENT_NAMESPACE.
@@ -60,6 +61,14 @@ enum namespace_sub_kind {
     NS_OP_SETNS   = 1,
     NS_OP_UNSHARE = 2,
 };
+
+enum unlink_sub_kind {
+    UNLINK_OP_UNLINKAT = 1,
+    UNLINK_OP_UNLINK   = 2,
+    UNLINK_OP_RMDIR    = 3,
+};
+
+// EVENT_SOCKET: sub_kind holds the address family (AF_ALG = 38).
 
 // Runtime filter & self-exclusion config updated from userspace.
 struct kguard_config {

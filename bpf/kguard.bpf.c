@@ -18,6 +18,18 @@ char LICENSE[] SEC("license") = "GPL";
 #define AF_INET 2
 #endif
 
+#ifndef AF_ALG
+#define AF_ALG 38
+#endif
+
+#ifndef AT_FDCWD
+#define AT_FDCWD -100
+#endif
+
+#ifndef AT_REMOVEDIR
+#define AT_REMOVEDIR 0x200
+#endif
+
 // Ring buffer: 512 KiB channel from kernel to user space.
 struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
@@ -781,23 +793,40 @@ int handle_finit_module(struct trace_event_raw_sys_enter *ctx)
     return 0;
 }
 
-// --- unlinkat monitoring (T1070.004 mass file deletion) -------------------
-SEC("tracepoint/syscalls/sys_enter_unlinkat")
-int handle_unlinkat(struct trace_event_raw_sys_enter *ctx)
+// --- unlink / unlinkat / rmdir monitoring (T1070.004 mass file deletion) ---
+static __always_inline int emit_unlink(__u8 op, int dfd, const char *path, __u64 flags)
 {
     struct event *e = reserve_event(EVENT_UNLINK);
     if (!e)
         return 0;
 
-    e->aux_id = (__u32)ctx->args[0]; // dfd
-    e->flags  = (__u64)ctx->args[2]; // flag
-    const char *path = (const char *)ctx->args[1];
+    e->sub_kind = op;
+    e->aux_id   = (__u32)dfd; // dfd
+    e->flags    = flags;      // flag
     if (path && bpf_probe_read_user_str(&e->filename, sizeof(e->filename), path) < 0) {
         count_string_read_failure(); // keep the event without the string
     }
 
     submit_reserved(e);
     return 0;
+}
+
+SEC("tracepoint/syscalls/sys_enter_unlinkat")
+int handle_unlinkat(struct trace_event_raw_sys_enter *ctx)
+{
+    return emit_unlink(UNLINK_OP_UNLINKAT, (int)ctx->args[0], (const char *)ctx->args[1], (__u64)ctx->args[2]);
+}
+
+SEC("tracepoint/syscalls/sys_enter_unlink")
+int handle_unlink(struct trace_event_raw_sys_enter *ctx)
+{
+    return emit_unlink(UNLINK_OP_UNLINK, AT_FDCWD, (const char *)ctx->args[0], 0);
+}
+
+SEC("tracepoint/syscalls/sys_enter_rmdir")
+int handle_rmdir(struct trace_event_raw_sys_enter *ctx)
+{
+    return emit_unlink(UNLINK_OP_RMDIR, AT_FDCWD, (const char *)ctx->args[0], AT_REMOVEDIR);
 }
 
 // --- setns / unshare monitoring (T1611 namespace escape) ------------------
@@ -828,4 +857,40 @@ int handle_unshare(struct trace_event_raw_sys_enter *ctx)
 
     submit_reserved(e);
     return 0;
+}
+
+// --- AF_ALG socket creation monitoring (CVE-2026-31431 entry point) -------
+static __always_inline int emit_socket(int family, int type)
+{
+    if (family != AF_ALG)
+        return 0;
+    struct event *e = reserve_event(EVENT_SOCKET);
+    if (!e)
+        return 0;
+    e->sub_kind = (__u8)family;
+    e->aux_id   = (__u32)family;
+    e->flags    = (__u64)(__u32)type;
+    submit_reserved(e);
+    return 0;
+}
+
+// Primary: every user socket creation passes __sock_create, including io_uring IORING_OP_SOCKET.
+SEC("fentry/__sock_create")
+int BPF_PROG(handle_sock_create, struct net *net, int family, int type, int protocol,
+             struct socket **res, int kern)
+{
+    if (!is_initialized())
+        return 0;
+    if (kern)
+        return 0; // kernel-internal sockets
+    return emit_socket(family, type);
+}
+
+// Fallback when fentry is unavailable: plain socket(2) only (io_uring path NOT covered).
+SEC("tracepoint/syscalls/sys_enter_socket")
+int handle_socket_tp(struct trace_event_raw_sys_enter *ctx)
+{
+    if (!is_initialized())
+        return 0;
+    return emit_socket((int)ctx->args[0], (int)ctx->args[1]);
 }

@@ -231,6 +231,8 @@ func (l *Loader) attachWithBinder(binder HookBinder, warnOut *os.File) (AttachRe
 		{"syscalls", "sys_enter_init_module", l.objs.HandleInitModule},
 		{"syscalls", "sys_enter_finit_module", l.objs.HandleFinitModule},
 		{"syscalls", "sys_enter_unlinkat", l.objs.HandleUnlinkat},
+		{"syscalls", "sys_enter_unlink", l.objs.HandleUnlink},
+		{"syscalls", "sys_enter_rmdir", l.objs.HandleRmdir},
 		{"syscalls", "sys_enter_setns", l.objs.HandleSetns},
 		{"syscalls", "sys_enter_unshare", l.objs.HandleUnshare},
 	}
@@ -296,6 +298,31 @@ func (l *Loader) attachWithBinder(binder HookBinder, warnOut *os.File) (AttachRe
 	} else {
 		if fa != nil {
 			l.links = append(l.links, fa)
+		}
+		res.Attached++
+	}
+
+	if fs, err := binder.AttachTracing(l.objs.HandleSockCreate); err != nil {
+		msg := fmt.Sprintf("warning: __sock_create hook unavailable (falling back to sys_enter_socket; io_uring IORING_OP_SOCKET not covered): %v", err)
+		res.Warnings = append(res.Warnings, msg)
+		if warnOut != nil {
+			fmt.Fprintln(warnOut, msg)
+		}
+		if tp, tpErr := binder.AttachTracepoint("syscalls", "sys_enter_socket", l.objs.HandleSocketTp); tpErr != nil {
+			tpMsg := fmt.Sprintf("warning: syscalls/sys_enter_socket hook unavailable: %v", tpErr)
+			res.Warnings = append(res.Warnings, tpMsg)
+			if warnOut != nil {
+				fmt.Fprintln(warnOut, tpMsg)
+			}
+		} else {
+			if tp != nil {
+				l.links = append(l.links, tp)
+			}
+			res.Attached++
+		}
+	} else {
+		if fs != nil {
+			l.links = append(l.links, fs)
 		}
 		res.Attached++
 	}
@@ -434,8 +461,12 @@ func (l *Loader) ProgramIDs() []uint32 {
 		l.objs.HandleInitModule,
 		l.objs.HandleFinitModule,
 		l.objs.HandleUnlinkat,
+		l.objs.HandleUnlink,
+		l.objs.HandleRmdir,
 		l.objs.HandleSetns,
 		l.objs.HandleUnshare,
+		l.objs.HandleSockCreate,
+		l.objs.HandleSocketTp,
 	}
 	var ids []uint32
 	for _, p := range progs {

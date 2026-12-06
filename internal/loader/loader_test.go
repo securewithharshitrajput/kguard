@@ -51,12 +51,12 @@ func TestUnavailableHookNonFatalAttach(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected non-fatal attach when optional hooks unavailable, got: %v", err)
 	}
-	// 2 required + 17 remaining optional = 19 attached; 5 warnings (ptrace, do_sys_openat2, openat2, connect, accept)
-	if res.Attached != 19 {
-		t.Fatalf("expected 19 remaining hooks attached, got %d", res.Attached)
+	// 2 required + 19 optional + socket fallback = 22 attached; 6 warnings (ptrace, do_sys_openat2, openat2, connect, accept, __sock_create)
+	if res.Attached != 22 {
+		t.Fatalf("expected 22 remaining hooks attached, got %d", res.Attached)
 	}
-	if len(res.Warnings) != 5 {
-		t.Fatalf("expected 5 clear warnings, got %d: %v", len(res.Warnings), res.Warnings)
+	if len(res.Warnings) != 6 {
+		t.Fatalf("expected 6 clear warnings, got %d: %v", len(res.Warnings), res.Warnings)
 	}
 	joined := strings.Join(res.Warnings, "\n")
 	if !strings.Contains(joined, "sys_enter_ptrace") || !strings.Contains(joined, "tcp_connect") {

@@ -476,9 +476,13 @@ func matches(m *MatchSpec, e *events.Event) bool {
 		}
 	}
 	if len(m.ScriptPrefix) > 0 || m.StdinScript != nil {
-		scriptArg, hasScript := firstNonFlagArg(e.Args)
+		interp := e.Comm
+		if interp == "" && len(e.Args) > 0 {
+			interp = filepath.Base(e.Args[0])
+		}
+		scriptArg, hasScript := firstNonFlagArg(interp, e.Args)
 		if len(m.ScriptPrefix) > 0 {
-			if !hasScript {
+			if !hasScript || scriptArg == "-" {
 				return false
 			}
 			if strings.HasPrefix(scriptArg, "/") {
@@ -488,8 +492,11 @@ func matches(m *MatchSpec, e *events.Event) bool {
 				return false
 			}
 		}
-		if m.StdinScript != nil && *m.StdinScript != (!hasScript) {
-			return false
+		if m.StdinScript != nil {
+			isStdin := !hasScript || scriptArg == "-"
+			if *m.StdinScript != isStdin {
+				return false
+			}
 		}
 	}
 	if len(m.ArgsContains) > 0 && !argsContainAny(e.Args, m.ArgsContains) {
@@ -603,14 +610,76 @@ func matchesAnyRegex(v string, res []*regexp.Regexp) bool {
 	return false
 }
 
-func firstNonFlagArg(args []string) (string, bool) {
+type interpKind uint8
+
+const (
+	interpPython interpKind = iota
+	interpShell
+	interpPerl
+	interpRuby
+)
+
+func classifyInterp(interp string) interpKind {
+	switch interp {
+	case "sh", "bash", "dash", "zsh", "ash", "ksh", "mksh", "busybox":
+		return interpShell
+	}
+	switch {
+	case strings.HasPrefix(interp, "perl"):
+		return interpPerl
+	case strings.HasPrefix(interp, "ruby"):
+		return interpRuby
+	default:
+		return interpPython
+	}
+}
+
+func takesValueFlag(kind interpKind, arg string) bool {
+	switch kind {
+	case interpShell:
+		return arg == "-o" || arg == "+o" || arg == "-O" || arg == "+O"
+	case interpPython:
+		return arg == "-W" || arg == "-X"
+	case interpPerl:
+		return arg == "-I"
+	case interpRuby:
+		return arg == "-r" || arg == "-I" || arg == "-C" || arg == "-E"
+	default:
+		return false
+	}
+}
+
+func firstNonFlagArg(interp string, args []string) (string, bool) {
 	if len(args) <= 1 {
 		return "", false
 	}
-	for _, a := range args[1:] {
-		if !strings.HasPrefix(a, "-") {
-			return a, true
+	kind := classifyInterp(interp)
+	isShell := kind == interpShell
+	for i := 1; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			if i+1 < len(args) {
+				return args[i+1], true
+			}
+			return "", false
 		}
+		if a == "-" {
+			if isShell && i+1 < len(args) {
+				return args[i+1], true
+			}
+			return "-", true
+		}
+		if isShell && strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 's') {
+			return "-", true
+		}
+		if takesValueFlag(kind, a) {
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-") || (isShell && strings.HasPrefix(a, "+")) {
+			continue
+		}
+		return a, true
 	}
 	return "", false
 }
