@@ -1,0 +1,1 @@
+{"Kind":"exec","Pid":114,"Ppid":90,"Uid":1000,"Comm":"bash","Filename":"/usr/bin/bash","Args":["bash","-c","tail -n 5 /tmp/build.log"],"TsNs":1000000000}

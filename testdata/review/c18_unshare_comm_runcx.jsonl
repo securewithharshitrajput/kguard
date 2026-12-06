@@ -1,0 +1,1 @@
+{"Kind":"namespace","Op":"unshare","SubKind":2,"Pid":119,"Ppid":90,"Uid":0,"Comm":"runcatcher","Flags":131072,"InContainer":true,"TsNs":1000000000}

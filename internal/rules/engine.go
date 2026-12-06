@@ -22,6 +22,7 @@ type Engine struct {
 	mu           sync.Mutex
 	seqStates    map[string]map[string]seqProgress
 	threshStates map[string]map[string]*threshWindow
+	dedupSeen    map[string]time.Time
 }
 
 type seqProgress struct {
@@ -45,6 +46,7 @@ func NewEngine(set *Set) *Engine {
 		set:          set,
 		seqStates:    make(map[string]map[string]seqProgress),
 		threshStates: make(map[string]map[string]*threshWindow),
+		dedupSeen:    make(map[string]time.Time),
 	}
 }
 
@@ -62,24 +64,69 @@ func (en *Engine) Evaluate(e *events.Event) []Rule {
 			continue
 		}
 		if r.HasSingleMatch() {
-			if matches(&r.Match, e) {
+			if matches(&r.Match, e) && en.shouldEmitDedup(&r, e, now) {
 				hits = append(hits, r)
 			}
 			continue
 		}
 		if r.Sequence != nil {
-			if en.evalSequence(&r, e, now) {
+			if en.evalSequence(&r, e, now) && en.shouldEmitDedup(&r, e, now) {
 				hits = append(hits, r)
 			}
 			continue
 		}
 		if r.Threshold != nil {
-			if en.evalThreshold(&r, e, now) {
+			if en.evalThreshold(&r, e, now) && en.shouldEmitDedup(&r, e, now) {
 				hits = append(hits, r)
 			}
 		}
 	}
 	return hits
+}
+
+func (en *Engine) shouldEmitDedup(r *Rule, e *events.Event, now time.Time) bool {
+	dur := r.dedupDur
+	if r.DedupWindow == "" && dur == 0 {
+		dur = 30 * time.Second
+	}
+	if dur <= 0 {
+		return true
+	}
+	key := r.ID + "|" + strconv.FormatUint(uint64(e.Pid), 10) + "|" + e.Filename
+
+	en.mu.Lock()
+	defer en.mu.Unlock()
+
+	if last, ok := en.dedupSeen[key]; ok {
+		if now.Before(last) {
+			if last.Sub(now) <= dur {
+				return false
+			}
+		} else if now.Sub(last) < dur {
+			return false
+		}
+	}
+	if len(en.dedupSeen) >= maxTrackedKeysPerRule {
+		pruneDedupMap(en.dedupSeen, now, dur)
+	}
+	en.dedupSeen[key] = now
+	return true
+}
+
+func pruneDedupMap(m map[string]time.Time, now time.Time, dur time.Duration) {
+	for k, ts := range m {
+		if !now.Before(ts) && now.Sub(ts) >= dur {
+			delete(m, k)
+		}
+	}
+	if len(m) >= maxTrackedKeysPerRule {
+		for k := range m {
+			delete(m, k)
+			if len(m) < maxTrackedKeysPerRule/2 {
+				break
+			}
+		}
+	}
 }
 
 func (en *Engine) evalSequence(r *Rule, e *events.Event, now time.Time) bool {

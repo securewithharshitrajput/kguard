@@ -1,0 +1,1 @@
+{"Kind":"module_load","Op":"finit_module","SubKind":2,"Pid":118,"Ppid":90,"Uid":0,"Comm":"modprobe","Filename":"rootkit.ko","TsNs":1000000000}

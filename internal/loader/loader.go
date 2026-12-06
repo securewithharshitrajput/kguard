@@ -5,13 +5,13 @@
 package loader
 
 import (
-	"syscall"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"sync"
+	"syscall"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -30,11 +30,11 @@ const (
 
 // bpfConfig mirrors `struct kguard_config` in bpf/common.h.
 type bpfConfig struct {
-	SelfPID        uint32
-	FilterLevel    uint32
-	FilterOpenAll  uint32
-	NumPrefixes    uint32
-	HostMntNSInum  uint32
+	SelfPID       uint32
+	FilterLevel   uint32
+	FilterOpenAll uint32
+	NumPrefixes   uint32
+	HostMntNSInum uint32
 }
 
 // bpfPathPrefix mirrors `struct path_prefix` in bpf/common.h.

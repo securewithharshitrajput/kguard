@@ -86,13 +86,15 @@ type Graph struct {
 	maxNodes int
 	maxEdges int
 
-	nodes     map[string]*Node
-	lru       *list.List // front = most recently touched, back = LRU victim
-	edges     []Edge
-	edgeSet   map[edgeKey]struct{}
-	outEdges  map[string]map[edgeKey]Edge
-	inEdges   map[string]map[edgeKey]Edge
-	evictions uint64
+	nodes        map[string]*Node
+	lru          *list.List // front = most recently touched, back = LRU victim
+	edges        []Edge
+	edgeSet      map[edgeKey]struct{}
+	outEdges     map[string]map[edgeKey]Edge
+	inEdges      map[string]map[edgeKey]Edge
+	evictions    uint64
+	dedupMu      sync.Mutex
+	patternDedup map[string]time.Time
 }
 
 // New creates a Graph with default memory bounds.
@@ -109,13 +111,14 @@ func NewWithLimits(maxNodes, maxEdges int) *Graph {
 		maxEdges = DefaultMaxEdges
 	}
 	return &Graph{
-		maxNodes: maxNodes,
-		maxEdges: maxEdges,
-		nodes:    make(map[string]*Node),
-		lru:      list.New(),
-		edgeSet:  make(map[edgeKey]struct{}),
-		outEdges: make(map[string]map[edgeKey]Edge),
-		inEdges:  make(map[string]map[edgeKey]Edge),
+		maxNodes:     maxNodes,
+		maxEdges:     maxEdges,
+		nodes:        make(map[string]*Node),
+		lru:          list.New(),
+		edgeSet:      make(map[edgeKey]struct{}),
+		outEdges:     make(map[string]map[edgeKey]Edge),
+		inEdges:      make(map[string]map[edgeKey]Edge),
+		patternDedup: make(map[string]time.Time),
 	}
 }
 
@@ -271,21 +274,63 @@ func (g *Graph) Record(e *events.Event) {
 	}
 }
 
+const patternDedupWindow = 60 * time.Second
+const maxPatternDedupEntries = 4096
+
 // MatchPatterns evaluates graph_pattern rules anchored at e's causal process lineage.
 func (g *Graph) MatchPatterns(e *events.Event, set *rules.Set) []rules.Rule {
 	if g == nil || e == nil || set == nil {
 		return nil
+	}
+	ts := time.Now()
+	if e.TsNs > 0 {
+		ts = time.Unix(0, int64(e.TsNs))
 	}
 	var hits []rules.Rule
 	for _, r := range set.Rules() {
 		if r.GraphPattern == nil {
 			continue
 		}
-		if g.matchesPattern(e, r.GraphPattern) {
+		if g.matchesPattern(e, r.GraphPattern) && g.shouldEmitPatternDedup(r.ID, e.Pid, ts) {
 			hits = append(hits, r)
 		}
 	}
 	return hits
+}
+
+func (g *Graph) shouldEmitPatternDedup(ruleID string, pid uint32, ts time.Time) bool {
+	key := fmt.Sprintf("%s|%d", ruleID, pid)
+	g.dedupMu.Lock()
+	defer g.dedupMu.Unlock()
+	if g.patternDedup == nil {
+		g.patternDedup = make(map[string]time.Time)
+	}
+	if last, ok := g.patternDedup[key]; ok {
+		if ts.Before(last) {
+			if last.Sub(ts) <= patternDedupWindow {
+				return false
+			}
+		} else if ts.Sub(last) < patternDedupWindow {
+			return false
+		}
+	}
+	if len(g.patternDedup) >= maxPatternDedupEntries {
+		for k, seen := range g.patternDedup {
+			if !ts.Before(seen) && ts.Sub(seen) >= patternDedupWindow {
+				delete(g.patternDedup, k)
+			}
+		}
+		if len(g.patternDedup) >= maxPatternDedupEntries {
+			for k := range g.patternDedup {
+				delete(g.patternDedup, k)
+				if len(g.patternDedup) < maxPatternDedupEntries/2 {
+					break
+				}
+			}
+		}
+	}
+	g.patternDedup[key] = ts
+	return true
 }
 
 func (g *Graph) matchesPattern(e *events.Event, gp *rules.GraphPatternSpec) bool {

@@ -3,6 +3,7 @@ package rules
 import (
 	"fmt"
 	"net"
+	"regexp"
 	"strings"
 	"time"
 
@@ -44,7 +45,7 @@ var (
 	validThresholdDistinct = map[string]bool{
 		"": true, "dst_port": true, "dst_ip": true, "filename": true, "comm": true,
 	}
-	netEvents = map[string]bool{"connect": true, "accept": true}
+	netEvents  = map[string]bool{"connect": true, "accept": true}
 	pathEvents = map[string]bool{
 		"exec": true, "file": true, "mount": true, "umount": true, "bpf": true,
 		"fsconfig": true, "chdir": true, "module_load": true, "unlink": true,
@@ -101,6 +102,16 @@ func (s *Set) Validate() ValidationReport {
 				Field:   "description",
 				Message: "missing rule description",
 			})
+		}
+
+		if r.DedupWindow != "" {
+			if d, err := time.ParseDuration(r.DedupWindow); err != nil || d < 0 || d > 24*time.Hour {
+				rep.Errors = append(rep.Errors, ValidationIssue{
+					RuleID:  id,
+					Field:   "dedup_window",
+					Message: fmt.Sprintf("invalid duration %q (must be >= 0 and <= 24h)", r.DedupWindow),
+				})
+			}
 		}
 
 		modes := 0
@@ -255,7 +266,7 @@ func validateMatchSpec(ruleID, prefix string, m *MatchSpec, rep *ValidationRepor
 				Message: fmt.Sprintf("network fields (dst_port/src_ip/dst_ip/dst_cidr) are invalid on event=%q (only valid for connect/accept)", ev),
 			})
 		}
-		if (len(m.FilePrefix) > 0 || len(m.NotFilePrefix) > 0 || len(m.FileContains) > 0 || len(m.NotFileContains) > 0) && !pathEvents[ev] {
+		if (len(m.FilePrefix) > 0 || len(m.NotFilePrefix) > 0 || len(m.FileContains) > 0 || len(m.NotFileContains) > 0 || len(m.FileRegex) > 0 || len(m.NotFileRegex) > 0) && !pathEvents[ev] {
 			rep.Errors = append(rep.Errors, ValidationIssue{
 				RuleID:  ruleID,
 				Field:   prefix,
@@ -302,6 +313,62 @@ func validateMatchSpec(ruleID, prefix string, m *MatchSpec, rep *ValidationRepor
 				RuleID:  ruleID,
 				Field:   prefix + ".target_uid",
 				Message: fmt.Sprintf("target_uid is invalid on event=%q (only valid for priv/bpf)", ev),
+			})
+		}
+	}
+
+	if len(m.NotExe) > 0 && ev != "unlink" {
+		rep.Errors = append(rep.Errors, ValidationIssue{
+			RuleID:  ruleID,
+			Field:   prefix + ".not_exe",
+			Message: fmt.Sprintf("not_exe is invalid on event=%q (only valid for unlink)", ev),
+		})
+	}
+	for _, p := range m.NotExe {
+		if !strings.HasPrefix(p, "/") {
+			rep.Errors = append(rep.Errors, ValidationIssue{
+				RuleID:  ruleID,
+				Field:   prefix + ".not_exe",
+				Message: fmt.Sprintf("not_exe entry %q must be an absolute path", p),
+			})
+		}
+	}
+	if m.OpenWrite != nil && ev != "file" {
+		rep.Errors = append(rep.Errors, ValidationIssue{
+			RuleID:  ruleID,
+			Field:   prefix + ".open_write",
+			Message: fmt.Sprintf("open_write is invalid on event=%q (only valid for file)", ev),
+		})
+	}
+	if len(m.ScriptPrefix) > 0 && ev != "exec" {
+		rep.Errors = append(rep.Errors, ValidationIssue{
+			RuleID:  ruleID,
+			Field:   prefix + ".script_prefix",
+			Message: fmt.Sprintf("script_prefix is invalid on event=%q (only valid for exec)", ev),
+		})
+	}
+	if m.StdinScript != nil && ev != "exec" {
+		rep.Errors = append(rep.Errors, ValidationIssue{
+			RuleID:  ruleID,
+			Field:   prefix + ".stdin_script",
+			Message: fmt.Sprintf("stdin_script is invalid on event=%q (only valid for exec)", ev),
+		})
+	}
+	for _, pat := range m.FileRegex {
+		if _, err := regexp.Compile(pat); err != nil {
+			rep.Errors = append(rep.Errors, ValidationIssue{
+				RuleID:  ruleID,
+				Field:   prefix + ".file_regex",
+				Message: fmt.Sprintf("invalid regex %q: %v", pat, err),
+			})
+		}
+	}
+	for _, pat := range m.NotFileRegex {
+		if _, err := regexp.Compile(pat); err != nil {
+			rep.Errors = append(rep.Errors, ValidationIssue{
+				RuleID:  ruleID,
+				Field:   prefix + ".not_file_regex",
+				Message: fmt.Sprintf("invalid regex %q: %v", pat, err),
 			})
 		}
 	}
@@ -358,7 +425,7 @@ func validateMatchSpec(ruleID, prefix string, m *MatchSpec, rep *ValidationRepor
 	checkOverlap(ruleID, prefix+".user", m.User, m.NotUser, &rep.Errors)
 	checkOverlap(ruleID, prefix+".file_prefix", m.FilePrefix, m.NotFilePrefix, &rep.Errors)
 
-	for _, list := range [][]string{m.Comm, m.NotComm, m.ParentComm, m.NotParentComm, m.Ancestor, m.NotAncestor, m.FilePrefix, m.NotFilePrefix} {
+	for _, list := range [][]string{m.Comm, m.NotComm, m.NotExe, m.ParentComm, m.NotParentComm, m.Ancestor, m.NotAncestor, m.FilePrefix, m.NotFilePrefix, m.FileRegex, m.NotFileRegex, m.ScriptPrefix} {
 		for _, item := range list {
 			if strings.ContainsRune(item, '\x00') {
 				rep.Errors = append(rep.Errors, ValidationIssue{
@@ -389,11 +456,14 @@ func checkOverlap(ruleID, field string, inc, exc []string, errs *[]ValidationIss
 func isMatchEmpty(m *MatchSpec) bool {
 	return m.Event == "" &&
 		len(m.Comm) == 0 && len(m.NotComm) == 0 && len(m.NotCommPrefix) == 0 &&
+		len(m.NotExe) == 0 &&
 		len(m.ParentComm) == 0 && len(m.NotParentComm) == 0 &&
 		len(m.Ancestor) == 0 && len(m.NotAncestor) == 0 &&
 		len(m.User) == 0 && len(m.NotUser) == 0 &&
 		len(m.FilePrefix) == 0 && len(m.NotFilePrefix) == 0 &&
 		len(m.FileContains) == 0 && len(m.NotFileContains) == 0 &&
+		len(m.FileRegex) == 0 && len(m.NotFileRegex) == 0 &&
+		m.OpenWrite == nil && len(m.ScriptPrefix) == 0 && m.StdinScript == nil &&
 		len(m.ArgsContains) == 0 &&
 		len(m.DstPort) == 0 && len(m.NotDstPort) == 0 &&
 		len(m.SrcIP) == 0 && len(m.DstIP) == 0 &&

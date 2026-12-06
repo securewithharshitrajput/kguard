@@ -1,0 +1,2 @@
+{"Kind":"exec","Pid":500,"Ppid":90,"Uid":1000,"Comm":"implant","Filename":"/tmp/implant","TsNs":1000000000}
+{"Kind":"connect","Pid":501,"Ppid":500,"Uid":1000,"Comm":"implant","DstIP":"203.0.113.9","Dport":8443,"TsNs":2000000000}

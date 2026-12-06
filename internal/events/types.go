@@ -142,49 +142,49 @@ type rawEvent struct {
 	InContainer uint8
 	_           [1]uint8
 	Pid         uint32
-	Ppid      uint32
-	Uid       uint32
-	Gid       uint32
-	ExitCode  uint32
-	TsNs      uint64
-	Flags     uint64
-	Saddr     uint32
-	Daddr     uint32
-	Sport     uint16
-	Dport     uint16
-	TargetPid uint32
-	TargetUid uint32
-	AuxID     uint32
-	Comm      [taskCommLen]byte
-	Filename  [maxFilenameLen]byte
-	Args      [maxArgsLen]byte
-	Target    [maxTargetLen]byte
+	Ppid        uint32
+	Uid         uint32
+	Gid         uint32
+	ExitCode    uint32
+	TsNs        uint64
+	Flags       uint64
+	Saddr       uint32
+	Daddr       uint32
+	Sport       uint16
+	Dport       uint16
+	TargetPid   uint32
+	TargetUid   uint32
+	AuxID       uint32
+	Comm        [taskCommLen]byte
+	Filename    [maxFilenameLen]byte
+	Args        [maxArgsLen]byte
+	Target      [maxTargetLen]byte
 }
 
 // Event is the decoded, user-friendly form passed around the pipeline.
 type Event struct {
-	Kind      Kind     `json:"Kind"`
-	SubKind     uint8  `json:"SubKind,omitempty"`
-	InContainer bool   `json:"InContainer,omitempty"`
-	Op        string   `json:"Op,omitempty"`
-	Pid       uint32   `json:"Pid"`
-	Ppid      uint32   `json:"Ppid"`
-	Uid       uint32   `json:"Uid"`
-	Gid       uint32   `json:"Gid"`
-	ExitCode  uint32   `json:"ExitCode,omitempty"`
-	TsNs      uint64   `json:"TsNs"`
-	Flags     uint64   `json:"Flags,omitempty"`
-	SrcIP     net.IP   `json:"SrcIP,omitempty"`
-	DstIP     net.IP   `json:"DstIP,omitempty"`
-	Sport     uint16   `json:"Sport,omitempty"`
-	Dport     uint16   `json:"Dport,omitempty"`
-	TargetPid uint32   `json:"TargetPid,omitempty"`
-	TargetUid uint32   `json:"TargetUid,omitempty"`
-	AuxID     uint32   `json:"AuxID,omitempty"`
-	Comm      string   `json:"Comm,omitempty"`
-	Filename  string   `json:"Filename,omitempty"`
-	Args      []string `json:"Args,omitempty"`
-	Target    string   `json:"Target,omitempty"`
+	Kind        Kind     `json:"Kind"`
+	SubKind     uint8    `json:"SubKind,omitempty"`
+	InContainer bool     `json:"InContainer,omitempty"`
+	Op          string   `json:"Op,omitempty"`
+	Pid         uint32   `json:"Pid"`
+	Ppid        uint32   `json:"Ppid"`
+	Uid         uint32   `json:"Uid"`
+	Gid         uint32   `json:"Gid"`
+	ExitCode    uint32   `json:"ExitCode,omitempty"`
+	TsNs        uint64   `json:"TsNs"`
+	Flags       uint64   `json:"Flags,omitempty"`
+	SrcIP       net.IP   `json:"SrcIP,omitempty"`
+	DstIP       net.IP   `json:"DstIP,omitempty"`
+	Sport       uint16   `json:"Sport,omitempty"`
+	Dport       uint16   `json:"Dport,omitempty"`
+	TargetPid   uint32   `json:"TargetPid,omitempty"`
+	TargetUid   uint32   `json:"TargetUid,omitempty"`
+	AuxID       uint32   `json:"AuxID,omitempty"`
+	Comm        string   `json:"Comm,omitempty"`
+	Filename    string   `json:"Filename,omitempty"`
+	Args        []string `json:"Args,omitempty"`
+	Target      string   `json:"Target,omitempty"`
 
 	// Filled in later by the enrich stage or synthetic telemetry.
 	Username     string   `json:"Username,omitempty"`
@@ -192,6 +192,7 @@ type Event struct {
 	Namespace    string   `json:"Namespace,omitempty"`
 	PodName      string   `json:"PodName,omitempty"`
 	ExeSHA256    string   `json:"ExeSHA256,omitempty"`
+	Exe          string   `json:"Exe,omitempty"`
 	ParentComm   string   `json:"ParentComm,omitempty"`
 	Ancestry     []string `json:"Ancestry,omitempty"`
 	DroppedCount uint64   `json:"DroppedCount,omitempty"`
@@ -215,20 +216,20 @@ func Decode(raw []byte) (*Event, error) {
 	}
 
 	e := &Event{
-		Kind:      Kind(r.Kind),
-		SubKind:   r.SubKind,
-		Pid:       r.Pid,
-		Ppid:      r.Ppid,
-		Uid:       r.Uid,
-		Gid:       r.Gid,
-		ExitCode:  r.ExitCode,
-		TsNs:      r.TsNs,
-		Flags:     r.Flags,
-		Sport:     r.Sport,
-		Dport:     r.Dport,
-		TargetPid: r.TargetPid,
-		TargetUid: r.TargetUid,
-		AuxID:     r.AuxID,
+		Kind:        Kind(r.Kind),
+		SubKind:     r.SubKind,
+		Pid:         r.Pid,
+		Ppid:        r.Ppid,
+		Uid:         r.Uid,
+		Gid:         r.Gid,
+		ExitCode:    r.ExitCode,
+		TsNs:        r.TsNs,
+		Flags:       r.Flags,
+		Sport:       r.Sport,
+		Dport:       r.Dport,
+		TargetPid:   r.TargetPid,
+		TargetUid:   r.TargetUid,
+		AuxID:       r.AuxID,
 		Comm:        cstr(r.Comm[:]),
 		Filename:    cstr(r.Filename[:]),
 		Target:      cstr(r.Target[:]),

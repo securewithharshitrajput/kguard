@@ -1,0 +1,2 @@
+{"Kind":"exec","Pid":604,"Ppid":1,"Uid":33,"Comm":"nginx","Filename":"/usr/sbin/nginx","TsNs":1000000000}
+{"Kind":"exec","Pid":605,"Ppid":604,"Uid":33,"Comm":"sh","Filename":"/bin/sh","Args":["sh"],"TsNs":2000000000}

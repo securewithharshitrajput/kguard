@@ -1,0 +1,1 @@
+{"Kind":"chdir","Pid":108,"Ppid":90,"Uid":0,"Comm":"runc:[2:INIT]","Filename":"/proc/1/fd/7","InContainer":true,"TsNs":1000000000}

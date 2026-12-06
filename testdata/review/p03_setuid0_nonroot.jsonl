@@ -1,0 +1,1 @@
+{"Kind":"priv","Op":"setuid","SubKind":1,"Pid":603,"Ppid":90,"Uid":1000,"TargetUid":0,"Comm":"exploit","TsNs":1000000000}

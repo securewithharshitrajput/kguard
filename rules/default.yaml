@@ -13,7 +13,7 @@ rules:
     compliance: [CIS-5.7.3, NSA-CISA-PrivExec, SOC2-CC7.2]
     match:
       event: exec
-      parent_comm: [nginx, apache2, httpd, php-fpm, php, tomcat, node]
+      parent_comm: [nginx, apache2, httpd, php-fpm, php, tomcat]
       comm: [sh, bash, dash, zsh, ash]
 
   - id: exec-from-tmp
@@ -49,6 +49,25 @@ rules:
       args_contains: ["|sh", "| sh", "|bash", "| bash", "-O-", "-qO-"]
       not_parent_comm: [50-motd-news]
 
+  - id: download-then-stdin-shell
+    description: A download tool and a shell reading its script from stdin were started by the same parent within 5s (curl | sh pattern).
+    severity: high
+    mitre: T1105
+    compliance: [CIS-5.7.3, NSA-CISA-PrivExec]
+    sequence:
+      within: 5s
+      group_by: ppid
+      steps:
+        - as: downloader
+          match:
+            event: exec
+            comm: [curl, wget]
+        - as: stdin_shell
+          match:
+            event: exec
+            comm: [sh, bash, dash, zsh, ash]
+            stdin_script: true
+
   - id: read-etc-shadow
     description: A non-system process opened /etc/shadow (credential dumping).
     severity: critical
@@ -57,21 +76,22 @@ rules:
     match:
       event: file
       file_prefix: [/etc/shadow]
-      min_uid: 1000
-      not_comm: [sudo, su, passwd, unix_chkpwd, chage, chsh, chfn, sshd, sshd-session]
+      # comm allowlists are spoofable and will be replaced by kernel exe-path allowlists in a later batch
+      not_comm: [sudo, su, passwd, unix_chkpwd, chage, chsh, chfn, sshd, sshd-session, login, chpasswd, useradd, usermod, userdel, groupadd, groupmod, groupdel, pwck, grpck, vipw, cron, crond, atd, polkitd, sssd_be]
 
   - id: modify-authorized-keys
-    description: A process touched an SSH authorized_keys file (possible backdoor).
+    description: A process opened an SSH authorized_keys file for writing (possible backdoor).
     severity: high
     mitre: T1098.004
     compliance: [NSA-CISA-CredAccess, PCI-DSS-11.5]
     match:
       event: file
       file_contains: [/.ssh/authorized_keys]
+      open_write: true
       not_comm: [sshd, sshd-session]
 
   - id: modify-persistence
-    description: A process wrote to a cron or systemd location (persistence).
+    description: A process opened a cron or systemd location for writing (persistence).
     severity: medium
     mitre: T1053
     compliance: [PCI-DSS-11.5, SOC2-CC7.2]
@@ -82,6 +102,7 @@ rules:
         - /var/spool/cron
         - /etc/systemd/system/
         - /etc/init.d/
+      open_write: true
       not_comm: [systemd, systemd-sysv-ge, systemd-generat, systemd-tmpfile, cron, crond, anacron, run-parts, systemctl, dpkg, apt, apt-get, nginx, rsyslogd, logrotate]
 
   - id: connect-to-mining-pool-port
@@ -131,13 +152,14 @@ rules:
       op: [ptrace, process_vm_readv]
 
   - id: priv-escalation-setuid-root
-    description: Process called setuid(0) or setgid(0) or capset from non-root context.
+    description: Process called setuid(0) or setgid(0) from non-root context.
     severity: high
     mitre: T1548
     compliance: [CIS-5.2.5, NSA-CISA-PrivExec]
     match:
       event: priv
-      op: [setuid, setgid, capset]
+      op: [setuid, setgid]
+      target_uid: 0
       min_uid: 1000
       not_comm: [sudo, su, passwd, pkexec, newgrp, unix_chkpwd, sshd, sshd-session]
 
@@ -222,13 +244,14 @@ rules:
       args_contains: ["enable", "start", "daemon-reload"]
 
   - id: ld-preload-hijack
-    description: Process opened /etc/ld.so.preload or /etc/ld.so.conf (shared library injection).
+    description: Process opened /etc/ld.so.preload or /etc/ld.so.conf for writing (shared library injection).
     severity: high
     mitre: T1574.006
     compliance: [PCI-DSS-11.5, SOC2-CC7.2]
     match:
       event: file
       file_prefix: [/etc/ld.so.preload, /etc/ld.so.conf]
+      open_write: true
 
   - id: read-k8s-serviceaccount-token
     description: Non-control-plane process read the pod Kubernetes ServiceAccount token.
@@ -288,7 +311,7 @@ rules:
     match:
       event: exec
       comm: [sh, bash, dash, zsh, ash, python, python3, perl, ruby]
-      args_contains: ["/tmp/", "/dev/shm/", "/var/tmp/", "/run/shm/"]
+      script_prefix: [/tmp/, /dev/shm/, /var/tmp/, /run/shm/]
       not_parent_comm: [dpkg, apt, apt-get]
 
   - id: shared-lib-loaded-from-tmp
@@ -350,7 +373,7 @@ rules:
     compliance: [CIS-5.2.1, NSA-CISA-PrivExec]
     match:
       event: chdir
-      file_contains: [/proc/self/fd/]
+      file_regex: ['^/proc/(self|thread-self|[0-9]+)/fd/', '^/dev/fd/']
       container_only: true
 
   - id: kernel-module-load
@@ -374,7 +397,9 @@ rules:
       group_by: pid
       match:
         event: unlink
+        # comm allowlists are spoofable; move to exe paths in the kernel batch
         not_comm: [go, compile, link, gcc, ld, cargo, rustc, dpkg, apt, apt-get, systemd-udevd]
+        not_exe: [/usr/bin/dockerd, /usr/sbin/dockerd, /usr/bin/containerd, /usr/local/bin/containerd, /usr/bin/containerd-shim-runc-v2, /usr/local/bin/containerd-shim-runc-v2, /usr/bin/runc, /usr/sbin/runc, /usr/local/sbin/runc, /usr/bin/crun, /usr/bin/podman, /usr/bin/conmon]
 
   - id: namespace-escape-attempt
     description: Containerized process invoked setns or unshare with mount, PID, or network namespace flags.

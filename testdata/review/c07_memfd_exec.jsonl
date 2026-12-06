@@ -1,0 +1,1 @@
+{"Kind":"exec","Pid":107,"Ppid":90,"Uid":1000,"Comm":"3","Filename":"/dev/fd/3","Args":["kworker"],"TsNs":1000000000}

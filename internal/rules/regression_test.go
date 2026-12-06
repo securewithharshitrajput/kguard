@@ -34,24 +34,24 @@ type testRawEvent struct {
 	SubKind     uint8
 	InContainer uint8
 	_           [1]uint8
-	Pid       uint32
-	Ppid      uint32
-	Uid       uint32
-	Gid       uint32
-	ExitCode  uint32
-	TsNs      uint64
-	Flags     uint64
-	Saddr     uint32
-	Daddr     uint32
-	Sport     uint16
-	Dport     uint16
-	TargetPid uint32
-	TargetUid uint32
-	AuxID     uint32
-	Comm      [16]byte
-	Filename  [256]byte
-	Args      [2048]byte
-	Target    [128]byte
+	Pid         uint32
+	Ppid        uint32
+	Uid         uint32
+	Gid         uint32
+	ExitCode    uint32
+	TsNs        uint64
+	Flags       uint64
+	Saddr       uint32
+	Daddr       uint32
+	Sport       uint16
+	Dport       uint16
+	TargetPid   uint32
+	TargetUid   uint32
+	AuxID       uint32
+	Comm        [16]byte
+	Filename    [256]byte
+	Args        [2048]byte
+	Target      [128]byte
 }
 
 func decodeRaw(t *testing.T, r testRawEvent) *events.Event {

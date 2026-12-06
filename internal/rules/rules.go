@@ -8,8 +8,11 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/harry/kguard/internal/events"
@@ -33,6 +36,7 @@ type MatchSpec struct {
 	Comm            []string `yaml:"comm"`
 	NotComm         []string `yaml:"not_comm"`
 	NotCommPrefix   []string `yaml:"not_comm_prefix"`
+	NotExe          []string `yaml:"not_exe"`
 	ParentComm      []string `yaml:"parent_comm"`
 	NotParentComm   []string `yaml:"not_parent_comm"`
 	Ancestor        []string `yaml:"ancestor"`
@@ -43,6 +47,11 @@ type MatchSpec struct {
 	NotFilePrefix   []string `yaml:"not_file_prefix"`
 	FileContains    []string `yaml:"file_contains"`
 	NotFileContains []string `yaml:"not_file_contains"`
+	FileRegex       []string `yaml:"file_regex"`
+	NotFileRegex    []string `yaml:"not_file_regex"`
+	OpenWrite       *bool    `yaml:"open_write"`
+	ScriptPrefix    []string `yaml:"script_prefix"`
+	StdinScript     *bool    `yaml:"stdin_script"`
 	ArgsContains    []string `yaml:"args_contains"`
 	DstPort         []uint16 `yaml:"dst_port"`
 	NotDstPort      []uint16 `yaml:"not_dst_port"`
@@ -63,10 +72,12 @@ type MatchSpec struct {
 	ContainerOnly   *bool    `yaml:"container_only"`
 	Namespace       []string `yaml:"namespace"`
 
-	// Pre-parsed CIDRs and flag masks populated at compile time.
-	dstNets    []*net.IPNet
-	notDstNets []*net.IPNet
-	flagsMask  uint64
+	// Pre-parsed CIDRs, regexes, and flag masks populated at compile time.
+	dstNets        []*net.IPNet
+	notDstNets     []*net.IPNet
+	flagsMask      uint64
+	fileRegexes    []*regexp.Regexp
+	notFileRegexes []*regexp.Regexp
 }
 
 // SequenceStep is one stage in a multi-step stateful sequence rule.
@@ -114,10 +125,13 @@ type Rule struct {
 	Compliance   []string          `yaml:"compliance"`
 	Tags         []string          `yaml:"tags"`
 	Namespaces   []string          `yaml:"namespaces"`
+	DedupWindow  string            `yaml:"dedup_window"`
 	Match        MatchSpec         `yaml:"match"`
 	Sequence     *SequenceSpec     `yaml:"sequence"`
 	Threshold    *ThresholdSpec    `yaml:"threshold"`
 	GraphPattern *GraphPatternSpec `yaml:"graph_pattern"`
+
+	dedupDur time.Duration
 }
 
 // HasSingleMatch reports whether the rule defines a single-event MatchSpec.
@@ -204,6 +218,15 @@ func parseRuleYAML(data []byte) (ruleFile, error) {
 func (s *Set) compile() error {
 	for i := range s.rules {
 		r := &s.rules[i]
+		if r.DedupWindow == "" {
+			r.dedupDur = 30 * time.Second
+		} else {
+			d, err := time.ParseDuration(r.DedupWindow)
+			if err != nil || d < 0 {
+				return fmt.Errorf("rule %q dedup_window: invalid duration %q", r.ID, r.DedupWindow)
+			}
+			r.dedupDur = d
+		}
 		if err := compileMatch(&r.Match); err != nil {
 			return fmt.Errorf("rule %q: %w", r.ID, err)
 		}
@@ -264,6 +287,22 @@ func compileMatch(m *MatchSpec) error {
 			return fmt.Errorf("unknown flag %q in flags_any", f)
 		}
 		m.flagsMask |= bit
+	}
+	m.fileRegexes = nil
+	for _, pat := range m.FileRegex {
+		re, err := regexp.Compile(pat)
+		if err != nil {
+			return fmt.Errorf("invalid file_regex %q: %w", pat, err)
+		}
+		m.fileRegexes = append(m.fileRegexes, re)
+	}
+	m.notFileRegexes = nil
+	for _, pat := range m.NotFileRegex {
+		re, err := regexp.Compile(pat)
+		if err != nil {
+			return fmt.Errorf("invalid not_file_regex %q: %w", pat, err)
+		}
+		m.notFileRegexes = append(m.notFileRegexes, re)
 	}
 	return nil
 }
@@ -382,6 +421,13 @@ func matches(m *MatchSpec, e *events.Event) bool {
 	if len(m.NotCommPrefix) > 0 && hasAnyPrefix(e.Comm, m.NotCommPrefix) {
 		return false
 	}
+	if len(m.NotExe) > 0 && e.Exe != "" && e.ContainerID == "" && !e.InContainer {
+		for _, x := range m.NotExe {
+			if e.Exe == x {
+				return false
+			}
+		}
+	}
 	if len(m.ParentComm) > 0 && !containsFold(m.ParentComm, e.ParentComm) {
 		return false
 	}
@@ -400,17 +446,51 @@ func matches(m *MatchSpec, e *events.Event) bool {
 	if len(m.NotUser) > 0 && containsFold(m.NotUser, e.Username) {
 		return false
 	}
-	if len(m.FilePrefix) > 0 && !hasAnyPrefix(e.Filename, m.FilePrefix) {
+	path := e.Filename
+	if strings.HasPrefix(path, "/") {
+		path = filepath.Clean(path)
+	}
+	if len(m.FilePrefix) > 0 && !hasAnyPrefix(path, m.FilePrefix) {
 		return false
 	}
-	if len(m.NotFilePrefix) > 0 && hasAnyPrefix(e.Filename, m.NotFilePrefix) {
+	if len(m.NotFilePrefix) > 0 && hasAnyPrefix(path, m.NotFilePrefix) {
 		return false
 	}
-	if len(m.FileContains) > 0 && !containsAny(e.Filename, m.FileContains) {
+	if len(m.FileContains) > 0 && !containsAny(path, m.FileContains) {
 		return false
 	}
-	if len(m.NotFileContains) > 0 && containsAny(e.Filename, m.NotFileContains) {
+	if len(m.NotFileContains) > 0 && containsAny(path, m.NotFileContains) {
 		return false
+	}
+	if len(m.fileRegexes) > 0 && !matchesAnyRegex(path, m.fileRegexes) {
+		return false
+	}
+	if len(m.notFileRegexes) > 0 && matchesAnyRegex(path, m.notFileRegexes) {
+		return false
+	}
+	if m.OpenWrite != nil {
+		const openWriteMask = uint64(syscall.O_WRONLY | syscall.O_RDWR | syscall.O_CREAT | syscall.O_TRUNC | syscall.O_APPEND)
+		isWrite := (e.Flags & openWriteMask) != 0
+		if *m.OpenWrite != isWrite {
+			return false
+		}
+	}
+	if len(m.ScriptPrefix) > 0 || m.StdinScript != nil {
+		scriptArg, hasScript := firstNonFlagArg(e.Args)
+		if len(m.ScriptPrefix) > 0 {
+			if !hasScript {
+				return false
+			}
+			if strings.HasPrefix(scriptArg, "/") {
+				scriptArg = filepath.Clean(scriptArg)
+			}
+			if !hasAnyPrefix(scriptArg, m.ScriptPrefix) {
+				return false
+			}
+		}
+		if m.StdinScript != nil && *m.StdinScript != (!hasScript) {
+			return false
+		}
 	}
 	if len(m.ArgsContains) > 0 && !argsContainAny(e.Args, m.ArgsContains) {
 		return false
@@ -514,11 +594,35 @@ func containsAny(v string, subs []string) bool {
 	return false
 }
 
+func matchesAnyRegex(v string, res []*regexp.Regexp) bool {
+	for _, re := range res {
+		if re.MatchString(v) {
+			return true
+		}
+	}
+	return false
+}
+
+func firstNonFlagArg(args []string) (string, bool) {
+	if len(args) <= 1 {
+		return "", false
+	}
+	for _, a := range args[1:] {
+		if !strings.HasPrefix(a, "-") {
+			return a, true
+		}
+	}
+	return "", false
+}
+
 func argsContainAny(args, subs []string) bool {
 	for _, a := range args {
 		if containsAny(a, subs) {
 			return true
 		}
+	}
+	if len(args) > 1 && containsAny(strings.Join(args, " "), subs) {
+		return true
 	}
 	return false
 }
