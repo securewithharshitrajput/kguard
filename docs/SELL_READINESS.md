@@ -2,7 +2,20 @@
 
 > The honest answer to **"Can I sell this yet?"**
 >
-> _Assessed: 2026-12-05 (Round 5) · Assessor hosts: Fedora 44 (`7.3.6`, Ryzen 5 5600H) + AWS EC2 `t3.micro` Ubuntu 24.04 (`6.8.0-1008-aws` & `7.0.0-1021-aws`)._
+> _Assessed: 2026-12-06 (Round 6) · Assessor hosts: Fedora 44 (`7.3.6`, Ryzen 5 5600H) + AWS EC2 `t3.micro` Ubuntu 24.04 (`6.8.0-1008-aws` & `7.0.0-1021-aws`)._
+
+## Round 6 Reliability & Coverage Gate (2026-12-06, AWS `t3.micro` `7.0.0-1021-aws`, `i-0035bd469726a50e1`)
+
+| Check | Status | Evidence |
+| --- | --- | --- |
+| Intermittent loss fixed | 1000/1000 PASS | Round 5 `2000/2000` `cat /etc/shadow` (`1000/1000` baseline + `1000/1000` under `stress-ng`; `0` reserve/string failures; `docs/evidence/real-kernel-aws-2026-12-05.md`) |
+| io_uring syscall detected | PASS (SQE PARTIAL) | `io_uring_setup` + `io_uring_enter` fire `io-uring-activity`; `IORING_OP_OPENAT` SQE file targets invisible (`0` `file` events; `docs/evidence/real-kernel-aws-2026-12-06.md`) |
+| CVE-2022-0185 detected | PATTERN ONLY | Pattern detected (`FSCONFIG_SET_STRING` ×20 burst -> `container-escape-fsconfig`, `KeyLen=511/ValueLen=4097`; real kernel heap-overflow exploit was not run and requires `<5.16.2`) |
+| CVE-2024-21626 detected | PATTERN ONLY | Simulated `cd /proc/self/fd/3` inside Docker `busybox` attributed in-kernel (`in_container=true`) and fired `container-cwd-escape` (Round 5 & Round 6; real `runc` exploit was not run) |
+| CVE-2026-31431 detected | NOT DETECTED | Core AF_ALG (`algif_aead`) primitive is not hooked; self-written simulation on patched `7.0.0-1021-aws` produced 0 events for `IORING_OP_SOCKET(AF_ALG)`; `io-uring-activity` fired only because the simulation used io_uring (`docs/evidence/real-kernel-aws-2026-12-06.md`) |
+| CVE-2025-31133 detected | NOT DETECTED (race) | Pure TOCTOU masked-path symlink swap inside Docker emitted `0` alerts (`symlinkat` unhooked, `runc:[2:INIT]` excluded); `chdir /proc/self/fd/3` fired `container-cwd-escape` (patched on `runc 1.3.4`; `docs/evidence/real-kernel-aws-2026-12-06.md`); the container-cwd-escape hit is the separate CVE-2024-21626 leaky-fd pattern |
+| FPR under load | 0/60min (provisional) | Round 6 `3,601s` run with `stress-ng`, 20×50 `/bin/true`, `logrotate -f`, `apt-get update`, `systemctl restart cron rsyslog`, and `docker run --rm busybox echo hello` ×10: `16,970` events, `661,830` rule evals, `17,006` hash-chained records verified, `0` ringbuf/string failures, **`0/60min` alerts** (`docs/evidence/real-kernel-aws-2026-12-06.md`); measured with comm-name exclusions on mass-file-deletion (attacker-controllable) — Batch 1 replaces them with exe-path checks and Test H must be re-run; 2 interpreter-exec-from-tmp false positives from `bash -c` commands mentioning /tmp were seen in the first attempt |
+| Python/C file wiper detected (x86_64) | NOT DETECTED | glibc unlink() uses legacy syscall nr 87, which is not hooked (see KERNEL_COVERAGE.md) |
 
 ## Round 5 Reliability & Coverage Gate (2026-12-05, AWS `t3.micro` `7.0.0-1021-aws`, `i-0cbf5c7e112b87e6d`)
 

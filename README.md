@@ -26,10 +26,13 @@
 
 > [!WARNING]
 > **Pre-release. Linux only. Detects but does not block by itself. If an
-> attacker controls the kernel, kguard cannot win. `io_uring` use is
-> detected at the syscall level, but a file opened or read through the ring is
-> not seen (network connects made through it are, via the `tcp_connect` hook). `userfaultfd`, `kexec_load`, and `keyctl` are NOT
-> hooked. No external security audit.**
+> attacker controls the kernel, kguard cannot win. NOT hooked (invisible):
+> AF_ALG crypto sockets (the CVE-2026-31431 "Copy Fail" primitive); the legacy
+> `unlink`/`rename` syscalls that glibc uses on x86_64 (e.g. Python `os.remove`);
+> `SCM_RIGHTS` fd passing; `symlinkat`/`renameat2` (the CVE-2025-31133 runc race);
+> IPv6 and UDP; `userfaultfd`, `kexec_load`, `keyctl`. `io_uring` use is detected
+> at the syscall level, but files opened through the ring are not seen. Processes
+> in `hostPID` containers are reported as host processes. No external security audit.**
 
 > **Tested on live kernels (`7.3.4` Fedora; `6.8.0-1008-aws`, `7.0.0-1018-aws` & `7.0.0-1021-aws` Ubuntu 24.04) and live Kubernetes (`kind`).** Every
 > code-level claim builds and passes tests from a clean checkout
@@ -59,12 +62,17 @@
 > syscall patterns of CVE-2022-0185 and CVE-2024-21626, not the real exploits: the
 > kernel and runc on that host are patched. The host attack matrix passed **10/10**.
 > MITRE CALDERA `5.0.0` + Sandcat: **6 of 12** techniques raised an alert (all 12 were
-> recorded as telemetry). A **60-minute** load-spike run (stress-ng, apt, logrotate,
-> service restarts; no container starts) produced **0 alerts** over `11,402` events.
-> Clone-to-first-alert **96s**. Multi-arch `amd64`+`arm64` image built; Trivy found
+> recorded as telemetry). Round 5's **60-minute** load-spike run (`11,402` events, no
+> container starts) and Round 6's **60-minute** mixed load run including
+> `docker run --rm busybox echo hello` ×10 (`16,970` events) both produced **0 alerts**
+> (`0/60min` FPR, measured with a comm-name exclusion that Batch 1 replaces; to be re-run). Round 6 ran a self-written CVE-2026-31431 simulation (patched kernel; the AF_ALG
+> primitive produced no events, `io-uring-activity` fired only because the simulation
+> used io_uring), a CVE-2025-31133 symlink race (0 alerts) and 10 Atomic Red Team
+> Linux techniques (7 detected). Clone-to-first-alert **96s**. Multi-arch `amd64`+`arm64` image built; Trivy found
 > **0 CRITICAL** CVEs in the scanned image. See
 > **[docs/evidence/real-kernel-aws-2026-12-04.md](docs/evidence/real-kernel-aws-2026-12-04.md)**,
 > **[docs/evidence/real-kernel-aws-2026-12-05.md](docs/evidence/real-kernel-aws-2026-12-05.md)**,
+> **[docs/evidence/real-kernel-aws-2026-12-06.md](docs/evidence/real-kernel-aws-2026-12-06.md)**,
 > and **[docs/KERNEL_COVERAGE.md](docs/KERNEL_COVERAGE.md)**.
 >
 > **Not yet proven:** the real CVE-2022-0185 and CVE-2024-21626 exploits (need an
