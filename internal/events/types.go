@@ -172,6 +172,7 @@ type Event struct {
 	Kind        Kind     `json:"Kind"`
 	SubKind     uint8    `json:"SubKind,omitempty"`
 	InContainer bool     `json:"InContainer,omitempty"`
+	UserNS      bool     `json:"UserNS,omitempty"`
 	Op          string   `json:"Op,omitempty"`
 	Pid         uint32   `json:"Pid"`
 	Ppid        uint32   `json:"Ppid"`
@@ -239,7 +240,8 @@ func Decode(raw []byte) (*Event, error) {
 		Comm:        cstr(r.Comm[:]),
 		Filename:    cstr(r.Filename[:]),
 		Target:      cstr(r.Target[:]),
-		InContainer: r.InContainer != 0,
+		InContainer: r.InContainer&0x1 != 0,
+		UserNS:      r.InContainer&0x2 != 0,
 	}
 	if e.Kind == KindMount || e.Kind == KindModuleLoad {
 		// For mount / module_load, args buffer carries a single NUL-terminated string (fstype / param_values).

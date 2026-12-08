@@ -354,6 +354,13 @@ func validateMatchSpec(ruleID, prefix string, m *MatchSpec, rep *ValidationRepor
 			Message: fmt.Sprintf("stdin_script is invalid on event=%q (only valid for exec)", ev),
 		})
 	}
+	if len(m.ArgvAny) > 0 && ev != "exec" {
+		rep.Errors = append(rep.Errors, ValidationIssue{
+			RuleID:  ruleID,
+			Field:   prefix + ".argv_any",
+			Message: fmt.Sprintf("argv_any is invalid on event=%q (only valid for exec)", ev),
+		})
+	}
 	for _, pat := range m.FileRegex {
 		if _, err := regexp.Compile(pat); err != nil {
 			rep.Errors = append(rep.Errors, ValidationIssue{
@@ -425,7 +432,7 @@ func validateMatchSpec(ruleID, prefix string, m *MatchSpec, rep *ValidationRepor
 	checkOverlap(ruleID, prefix+".user", m.User, m.NotUser, &rep.Errors)
 	checkOverlap(ruleID, prefix+".file_prefix", m.FilePrefix, m.NotFilePrefix, &rep.Errors)
 
-	for _, list := range [][]string{m.Comm, m.NotComm, m.NotExe, m.ParentComm, m.NotParentComm, m.Ancestor, m.NotAncestor, m.FilePrefix, m.NotFilePrefix, m.FileRegex, m.NotFileRegex, m.ScriptPrefix} {
+	for _, list := range [][]string{m.Comm, m.NotComm, m.NotExe, m.ParentComm, m.NotParentComm, m.Ancestor, m.NotAncestor, m.FilePrefix, m.NotFilePrefix, m.FileRegex, m.NotFileRegex, m.ScriptPrefix, m.ArgvAny} {
 		for _, item := range list {
 			if strings.ContainsRune(item, '\x00') {
 				rep.Errors = append(rep.Errors, ValidationIssue{
@@ -464,12 +471,12 @@ func isMatchEmpty(m *MatchSpec) bool {
 		len(m.FileContains) == 0 && len(m.NotFileContains) == 0 &&
 		len(m.FileRegex) == 0 && len(m.NotFileRegex) == 0 &&
 		m.OpenWrite == nil && len(m.ScriptPrefix) == 0 && m.StdinScript == nil &&
-		len(m.ArgsContains) == 0 &&
+		len(m.ArgsContains) == 0 && len(m.ArgvAny) == 0 &&
 		len(m.DstPort) == 0 && len(m.NotDstPort) == 0 &&
 		len(m.SrcIP) == 0 && len(m.DstIP) == 0 &&
 		len(m.DstCIDR) == 0 && len(m.NotDstCIDR) == 0 &&
 		len(m.Op) == 0 && len(m.Cmd) == 0 && m.TargetUID == nil && m.TargetPID == nil &&
 		m.MinUID == nil && m.MaxUID == nil && m.MinToSubmit == nil &&
 		m.MinKeyLen == nil && m.MinValueLen == nil && len(m.FlagsAny) == 0 &&
-		m.ContainerOnly == nil && len(m.Namespace) == 0
+		m.ContainerOnly == nil && !m.InitUserNSOnly && len(m.Namespace) == 0
 }

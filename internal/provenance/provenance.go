@@ -337,6 +337,17 @@ func (g *Graph) matchesPattern(e *events.Event, gp *rules.GraphPatternSpec) bool
 	if len(gp.Chain) < 2 {
 		return false
 	}
+	scoped := false
+	for _, stage := range gp.Chain {
+		if strings.EqualFold(stage, "container") {
+			scoped = true
+			break
+		}
+	}
+	if scoped && e.ContainerID == "" {
+		return false
+	}
+
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 
@@ -349,6 +360,19 @@ func (g *Graph) matchesPattern(e *events.Event, gp *rules.GraphPatternSpec) bool
 	neighborhood := make(map[string]*Node)
 	var processChain []string
 
+	allowedNode := func(n *Node) bool {
+		if !scoped {
+			return true
+		}
+		if n.Kind == NodeProcess && n.Metadata["container_id"] != e.ContainerID {
+			return false
+		}
+		if n.Kind == NodeContainer && n.ID != "ctr:"+e.ContainerID {
+			return false
+		}
+		return true
+	}
+
 	var collectUp func(id string, d int)
 	collectUp = func(id string, d int) {
 		if d > maxDepth {
@@ -358,7 +382,7 @@ func (g *Graph) matchesPattern(e *events.Event, gp *rules.GraphPatternSpec) bool
 			return
 		}
 		n, ok := g.nodes[id]
-		if !ok {
+		if !ok || !allowedNode(n) {
 			return
 		}
 		neighborhood[id] = n
@@ -379,7 +403,7 @@ func (g *Graph) matchesPattern(e *events.Event, gp *rules.GraphPatternSpec) bool
 			return
 		}
 		n, ok := g.nodes[id]
-		if !ok {
+		if !ok || !allowedNode(n) {
 			return
 		}
 		neighborhood[id] = n

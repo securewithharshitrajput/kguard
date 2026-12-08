@@ -4,7 +4,6 @@
 package enrich
 
 import (
-	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -217,16 +216,20 @@ func (en *Enricher) hashFile(path string) string {
 var cgroupIDRe = regexp.MustCompile(`[0-9a-f]{64}`)
 
 func containerID(pid uint32) string {
-	f, err := os.Open("/proc/" + strconv.FormatUint(uint64(pid), 10) + "/cgroup")
+	b, err := os.ReadFile("/proc/" + strconv.FormatUint(uint64(pid), 10) + "/cgroup")
 	if err != nil {
 		return ""
 	}
-	defer f.Close()
+	return containerIDFromCgroup(string(b))
+}
 
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		if m := cgroupIDRe.FindString(sc.Text()); m != "" {
-			return m[:12]
+func containerIDFromCgroup(content string) string {
+	for _, line := range strings.Split(content, "\n") {
+		for _, idx := range cgroupIDRe.FindAllStringIndex(line, -1) {
+			if strings.HasSuffix(line[:idx[0]], "conmon-") {
+				continue
+			}
+			return line[idx[0] : idx[0]+12]
 		}
 	}
 	return ""

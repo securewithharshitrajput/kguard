@@ -94,12 +94,15 @@ struct kguard_stats {
     __u64 string_read_failures;      // bpf_probe_read_user_str returned < 0
 };
 
+#define KG_IN_CONTAINER 0x1
+#define KG_IN_USERNS    0x2
+
 // One fixed-size record per event, sent through the ring buffer.
 // A single struct (rather than one per kind) keeps the Go decoder simple.
 struct event {
     __u8  kind;        // enum event_kind
     __u8  sub_kind;    // enum ptrace_sub_kind / priv_sub_kind
-    __u8  in_container; // 1 if task mount-ns != host PID 1 mount-ns (set in-kernel)
+    __u8  in_container; // bit0 KG_IN_CONTAINER: own mnt ns + nested pid ns (heuristic); bit1 KG_IN_USERNS: task cred is in a non-initial user namespace
     __u8  _pad[1];
     __u32 pid;         // process (thread group) id
     __u32 ppid;        // parent pid

@@ -140,6 +140,7 @@ rules:
     match:
       event: mount
       container_only: true
+      init_userns_only: true
       not_comm: ["runc:[2:INIT]", "runc:[1:CHILD]", runc, crun, containerd-shim]
 
   - id: ptrace-credential-theft
@@ -161,6 +162,7 @@ rules:
       op: [setuid, setgid]
       target_uid: 0
       min_uid: 1000
+      init_userns_only: true
       not_comm: [sudo, su, passwd, pkexec, newgrp, unix_chkpwd, sshd, sshd-session]
 
   - id: af-alg-socket-unprivileged
@@ -249,7 +251,7 @@ rules:
       event: exec
       container_only: true
       comm: [docker, podman, nerdctl, ctr, crictl, kubectl]
-      args_contains: ["run", "create", "exec"]
+      argv_any: [run, create, exec]
 
   - id: exec-systemd-service-manipulation
     description: Containerized process invoked systemctl to start/enable/reload services.
@@ -377,7 +379,8 @@ rules:
     mitre: T1068
     compliance: [CIS-5.2.1, NSA-CISA-PrivExec]
     threshold:
-      count: 15
+      # rootless crun issues ~16 FSCONFIG_SET_STRING per container start (Test H, Fedora 7.3.6); 40 leaves headroom. Rate thresholds are evadable by slowing down; a key-repetition signal is planned.
+      count: 40
       gt: true
       window: 10s
       group_by: pid
@@ -429,6 +432,7 @@ rules:
       event: namespace
       flags_any: [CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWNET]
       container_only: true
+      init_userns_only: true
       # Container runtimes legitimately create namespaces while starting a
       # container; exclude them so normal `docker run`/`crun` does not alert.
       # A real in-container escape runs unshare/setns from another binary.

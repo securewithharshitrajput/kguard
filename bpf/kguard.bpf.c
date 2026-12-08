@@ -184,8 +184,11 @@ static __always_inline struct event *reserve_event(__u8 kind)
         unsigned int mnt_inum = BPF_CORE_READ(task, nsproxy, mnt_ns, ns.inum);
         unsigned int pid_lvl  = BPF_CORE_READ(task, nsproxy, pid_ns_for_children, level);
         if (mnt_inum != 0 && mnt_inum != cfg2->host_mnt_ns_inum && pid_lvl > 0)
-            e->in_container = 1;
+            e->in_container |= KG_IN_CONTAINER;
     }
+    int uns_lvl = BPF_CORE_READ(task, cred, user_ns, level);
+    if (uns_lvl > 0)
+        e->in_container |= KG_IN_USERNS;
     return e;
 }
 

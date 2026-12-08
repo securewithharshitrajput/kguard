@@ -139,13 +139,13 @@ func TestFsconfigExploitArgsDetected(t *testing.T) {
 	if hasRuleID(en.Evaluate(first), "container-escape-fsconfig") {
 		t.Fatal("fired on the first call")
 	}
-	for i := 1; i < 15; i++ {
+	for i := 1; i < 40; i++ {
 		if hasRuleID(en.Evaluate(call(6001, i, "source", 255)), "container-escape-fsconfig") {
 			t.Fatalf("fired early at call %d", i+1)
 		}
 	}
-	if !hasRuleID(en.Evaluate(call(6001, 15, "source", 255)), "container-escape-fsconfig") {
-		t.Fatal("expected container-escape-fsconfig on the 16th FSCONFIG_SET_STRING call within 10s")
+	if !hasRuleID(en.Evaluate(call(6001, 40, "source", 255)), "container-escape-fsconfig") {
+		t.Fatal("expected container-escape-fsconfig on the 41st FSCONFIG_SET_STRING call within 10s")
 	}
 
 	// A normal overlay mount through the new mount API: a few options, one process.

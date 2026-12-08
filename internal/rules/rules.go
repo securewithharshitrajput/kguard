@@ -53,6 +53,7 @@ type MatchSpec struct {
 	ScriptPrefix    []string `yaml:"script_prefix"`
 	StdinScript     *bool    `yaml:"stdin_script"`
 	ArgsContains    []string `yaml:"args_contains"`
+	ArgvAny         []string `yaml:"argv_any"`
 	DstPort         []uint16 `yaml:"dst_port"`
 	NotDstPort      []uint16 `yaml:"not_dst_port"`
 	SrcIP           []string `yaml:"src_ip"`
@@ -70,6 +71,7 @@ type MatchSpec struct {
 	MinValueLen     *uint32  `yaml:"min_value_len"`
 	FlagsAny        []string `yaml:"flags_any"`
 	ContainerOnly   *bool    `yaml:"container_only"`
+	InitUserNSOnly  bool     `yaml:"init_userns_only"`
 	Namespace       []string `yaml:"namespace"`
 
 	// Pre-parsed CIDRs, regexes, and flag masks populated at compile time.
@@ -397,6 +399,13 @@ func namespaceAllowed(allowed []string, ns string) bool {
 	return containsFold(allowed, ns)
 }
 
+// isContainerized: a container ID from cgroups always counts. The kernel
+// heuristic bit counts only in the initial user namespace, because unprivileged
+// sandboxes (bwrap, flatpak, pasta, browsers) look like containers but are not.
+func isContainerized(e *events.Event) bool {
+	return e.ContainerID != "" || (e.InContainer && !e.UserNS)
+}
+
 func matches(m *MatchSpec, e *events.Event) bool {
 	if m.Event != "" && !strings.EqualFold(m.Event, e.Kind.String()) {
 		return false
@@ -404,10 +413,13 @@ func matches(m *MatchSpec, e *events.Event) bool {
 	if len(m.Namespace) > 0 && !containsFold(m.Namespace, e.Namespace) {
 		return false
 	}
+	if m.InitUserNSOnly && e.UserNS {
+		return false
+	}
 	if m.ContainerOnly != nil {
 		// Trust the in-kernel mount-namespace flag first; it is set even for
 		// processes that exit before userspace can read /proc/<pid>/cgroup.
-		inContainer := e.InContainer || e.ContainerID != ""
+		inContainer := isContainerized(e)
 		if *m.ContainerOnly != inContainer {
 			return false
 		}
@@ -421,7 +433,10 @@ func matches(m *MatchSpec, e *events.Event) bool {
 	if len(m.NotCommPrefix) > 0 && hasAnyPrefix(e.Comm, m.NotCommPrefix) {
 		return false
 	}
-	if len(m.NotExe) > 0 && e.Exe != "" && e.ContainerID == "" && !e.InContainer {
+	// Exe comes from /proc/<pid>/exe. A process in its own user+mount namespace can
+	// fake that path with a bind mount (unshare -Urm + mount --bind wiper /usr/bin/dnf5),
+	// so the exe allowlist never applies there. Kernel exe identity is planned (Part B).
+	if len(m.NotExe) > 0 && e.Exe != "" && !isContainerized(e) && !e.UserNS {
 		for _, x := range m.NotExe {
 			if e.Exe == x {
 				return false
@@ -500,6 +515,9 @@ func matches(m *MatchSpec, e *events.Event) bool {
 		}
 	}
 	if len(m.ArgsContains) > 0 && !argsContainAny(e.Args, m.ArgsContains) {
+		return false
+	}
+	if len(m.ArgvAny) > 0 && !argvContainsExact(e.Args, m.ArgvAny) {
 		return false
 	}
 	if len(m.DstPort) > 0 && !portIn(m.DstPort, e.Dport) {
@@ -692,6 +710,20 @@ func argsContainAny(args, subs []string) bool {
 	}
 	if len(args) > 1 && containsAny(strings.Join(args, " "), subs) {
 		return true
+	}
+	return false
+}
+
+func argvContainsExact(args, wants []string) bool {
+	if len(args) < 2 {
+		return false
+	}
+	for _, a := range args[1:] {
+		for _, w := range wants {
+			if a == w {
+				return true
+			}
+		}
 	}
 	return false
 }
