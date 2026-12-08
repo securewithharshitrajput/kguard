@@ -420,6 +420,7 @@ func monitorHealth(
 	t := time.NewTicker(2 * time.Second)
 	defer t.Stop()
 	bp := loader.NewBackpressureController(0.01)
+	gl := &loader.GapLimiter{Every: 5 * time.Minute}
 
 	for {
 		select {
@@ -447,10 +448,14 @@ func monitorHealth(
 				met.AddDropped("ringbuf_full", loss.DroppedDelta)
 				fl.RecordDrops(loss.DroppedDelta)
 			}
-			if loss.EmitGap {
+			if emit, high, strFails := gl.Decide(loss, time.Now()); emit {
 				gapCount := loss.DroppedDelta
-				if gapCount < loss.ReserveFailureDelta+loss.StringFailureDelta {
-					gapCount = loss.ReserveFailureDelta + loss.StringFailureDelta
+				if gapCount < loss.ReserveFailureDelta+strFails {
+					gapCount = loss.ReserveFailureDelta + strFails
+				}
+				sev := rules.SevMedium
+				if high {
+					sev = rules.SevHigh
 				}
 				gapEv := &events.Event{
 					Kind:         events.KindTelemetryGap,
@@ -461,9 +466,9 @@ func monitorHealth(
 					ID: "telemetry-gap",
 					Description: fmt.Sprintf(
 						"Kernel telemetry loss detected (dropped=%d, ringbuf_reserve_failures=%d, string_read_failures=%d); backpressure filter_level=%d.",
-						loss.DroppedDelta, loss.ReserveFailureDelta, loss.StringFailureDelta, curLevel,
+						loss.DroppedDelta, loss.ReserveFailureDelta, strFails, curLevel,
 					),
-					Severity: rules.SevHigh,
+					Severity: sev,
 					Mitre:    "T1562",
 				}
 				met.RecordAlert(metrics.AlertRecord{

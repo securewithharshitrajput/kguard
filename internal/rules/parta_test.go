@@ -118,6 +118,7 @@ func TestPartADetectionRules(t *testing.T) {
 				Pid:         904,
 				Comm:        "rpm",
 				Exe:         "/usr/bin/rpm",
+				ExeVerified: true,
 				ContainerID: "",
 				Filename:    fmt.Sprintf("/var/lib/rpm/f%d", i),
 				TsNs:        uint64(base.Add(time.Duration(i) * time.Millisecond).UnixNano()),

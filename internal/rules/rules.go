@@ -433,10 +433,12 @@ func matches(m *MatchSpec, e *events.Event) bool {
 	if len(m.NotCommPrefix) > 0 && hasAnyPrefix(e.Comm, m.NotCommPrefix) {
 		return false
 	}
-	// Exe comes from /proc/<pid>/exe. A process in its own user+mount namespace can
-	// fake that path with a bind mount (unshare -Urm + mount --bind wiper /usr/bin/dnf5),
-	// so the exe allowlist never applies there. Kernel exe identity is planned (Part B).
-	if len(m.NotExe) > 0 && e.Exe != "" && !isContainerized(e) && !e.UserNS {
+	// Exe comes from /proc/<pid>/exe, and a process in its own user+mount namespace can
+	// fake that path with a bind mount (unshare -Urm + mount --bind wiper /usr/bin/dnf5).
+	// The allowlist therefore applies only when the enricher verified that the running
+	// binary is the same file (device+inode) as Exe in the host root. Verification happens
+	// in userspace after the event, so it is racy; kernel exe identity is planned (Part B).
+	if len(m.NotExe) > 0 && e.Exe != "" && e.ExeVerified && !isContainerized(e) {
 		for _, x := range m.NotExe {
 			if e.Exe == x {
 				return false

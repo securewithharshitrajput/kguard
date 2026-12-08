@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/user"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -27,6 +28,11 @@ type ctrMeta struct {
 	podName   string
 }
 
+type exeInfo struct {
+	path     string
+	verified bool
+}
+
 // Enricher fills in derived fields with bounded memory caches.
 type Enricher struct {
 	tree *proctree.Tree
@@ -35,7 +41,11 @@ type Enricher struct {
 	userByID   map[uint32]string
 	hashByPath map[string]string
 	ctrByPID   map[uint32]ctrMeta
-	exeByPID   map[uint32]string
+	exeByPID   map[uint32]exeInfo
+
+	// hostRoot is where Exe paths are resolved to check their identity: the host init's root, also
+	// correct when kguard itself runs in a container with hostPID. Tests override it.
+	hostRoot string
 
 	// HashExecutables controls whether exec events get a SHA-256 of their
 	// binary. Hashing touches disk, so it can be disabled for very hot hosts.
@@ -48,7 +58,8 @@ func New(tree *proctree.Tree) *Enricher {
 		userByID:        make(map[uint32]string),
 		hashByPath:      make(map[string]string),
 		ctrByPID:        make(map[uint32]ctrMeta),
-		exeByPID:        make(map[uint32]string),
+		exeByPID:        make(map[uint32]exeInfo),
+		hostRoot:        "/proc/1/root",
 		HashExecutables: true,
 	}
 }
@@ -98,7 +109,7 @@ func (en *Enricher) Apply(e *events.Event) {
 	}
 
 	if (e.Kind == events.KindUnlink || e.Kind == events.KindSocket) && e.Exe == "" && e.Pid > 0 {
-		e.Exe = en.exePath(e.Pid)
+		e.Exe, e.ExeVerified = en.exePath(e.Pid)
 	}
 
 	if e.Kind == events.KindExit && e.Pid > 0 {
@@ -109,26 +120,43 @@ func (en *Enricher) Apply(e *events.Event) {
 	}
 }
 
-func (en *Enricher) exePath(pid uint32) string {
+// sameFile reports whether a and b resolve (following symlinks, including the
+// /proc/<pid>/exe magic link) to the same file: same device and inode.
+func sameFile(a, b string) bool {
+	fa, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	fb, err := os.Stat(b)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(fa, fb)
+}
+
+func (en *Enricher) exePath(pid uint32) (string, bool) {
 	en.mu.Lock()
-	if p, ok := en.exeByPID[pid]; ok {
+	if info, ok := en.exeByPID[pid]; ok {
 		en.mu.Unlock()
-		return p
+		return info.path, info.verified
 	}
 	en.mu.Unlock()
 
-	target, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+	procExe := fmt.Sprintf("/proc/%d/exe", pid)
+	target, err := os.Readlink(procExe)
 	if err != nil || strings.HasSuffix(target, " (deleted)") {
-		return ""
+		return "", false
 	}
+
+	verified := sameFile(procExe, filepath.Join(en.hostRoot, target))
 
 	en.mu.Lock()
 	if len(en.exeByPID) >= maxCacheEntries {
-		en.exeByPID = make(map[uint32]string)
+		en.exeByPID = make(map[uint32]exeInfo)
 	}
-	en.exeByPID[pid] = target
+	en.exeByPID[pid] = exeInfo{path: target, verified: verified}
 	en.mu.Unlock()
-	return target
+	return target, verified
 }
 
 // resolveContainer looks up container/K8s metadata from cache, /proc/<pid>, or

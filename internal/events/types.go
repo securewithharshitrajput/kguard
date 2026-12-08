@@ -194,12 +194,16 @@ type Event struct {
 	Target      string   `json:"Target,omitempty"`
 
 	// Filled in later by the enrich stage or synthetic telemetry.
-	Username     string   `json:"Username,omitempty"`
-	ContainerID  string   `json:"ContainerID,omitempty"`
-	Namespace    string   `json:"Namespace,omitempty"`
-	PodName      string   `json:"PodName,omitempty"`
-	ExeSHA256    string   `json:"ExeSHA256,omitempty"`
-	Exe          string   `json:"Exe,omitempty"`
+	Username    string `json:"Username,omitempty"`
+	ContainerID string `json:"ContainerID,omitempty"`
+	Namespace   string `json:"Namespace,omitempty"`
+	PodName     string `json:"PodName,omitempty"`
+	ExeSHA256   string `json:"ExeSHA256,omitempty"`
+	Exe         string `json:"Exe,omitempty"`
+	// ExeVerified is true only when the enricher confirmed that the running binary
+	// (/proc/<pid>/exe) is the same file (device + inode) as Exe in the host root
+	// (/proc/1/root + Exe). not_exe allowlists apply only to verified paths.
+	ExeVerified  bool     `json:"ExeVerified,omitempty"`
 	ParentComm   string   `json:"ParentComm,omitempty"`
 	Ancestry     []string `json:"Ancestry,omitempty"`
 	DroppedCount uint64   `json:"DroppedCount,omitempty"`

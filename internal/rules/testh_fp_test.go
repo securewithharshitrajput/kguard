@@ -306,6 +306,7 @@ func TestTestHFalsePositives(t *testing.T) {
 				Uid:         0,
 				Comm:        "dnf5",
 				Exe:         "/usr/bin/dnf5",
+				ExeVerified: true,
 				UserNS:      false,
 				InContainer: false,
 				ContainerID: "",
@@ -360,6 +361,7 @@ func TestTestHFalsePositives(t *testing.T) {
 				Uid:         1000,
 				Comm:        "go",
 				Exe:         "/usr/lib/golang/bin/go",
+				ExeVerified: true,
 				UserNS:      false,
 				InContainer: false,
 				ContainerID: "",
@@ -372,6 +374,90 @@ func TestTestHFalsePositives(t *testing.T) {
 		}
 		if counts["mass-file-deletion"] != 0 {
 			t.Fatalf("19: expected 0 mass-file-deletion hits for real host /usr/lib/golang/bin/go, got %d (all=%v)", counts["mass-file-deletion"], counts)
+		}
+	})
+
+	t.Run("20_rootless_podman_verified_userns_no_fire", func(t *testing.T) {
+		en := NewEngine(defSet)
+		counts := make(map[string]int)
+		for i := 0; i < 101; i++ {
+			ev := &events.Event{
+				Kind:        events.KindUnlink,
+				SubKind:     2,
+				Op:          "unlink",
+				Pid:         1020,
+				Uid:         1000,
+				Comm:        "podman",
+				Exe:         "/usr/bin/podman",
+				ExeVerified: true,
+				UserNS:      true,
+				InContainer: false,
+				ContainerID: "",
+				Filename:    fmt.Sprintf("/home/u/f%d", i),
+				TsNs:        uint64(base.Add(time.Duration(i) * time.Millisecond).UnixNano()),
+			}
+			for _, h := range en.Evaluate(ev) {
+				counts[h.ID]++
+			}
+		}
+		if counts["mass-file-deletion"] != 0 {
+			t.Fatalf("20: expected 0 mass-file-deletion hits for verified rootless podman, got %d (all=%v)", counts["mass-file-deletion"], counts)
+		}
+	})
+
+	t.Run("21_dnf5_path_unverified_fires", func(t *testing.T) {
+		en := NewEngine(defSet)
+		counts := make(map[string]int)
+		for i := 0; i < 101; i++ {
+			ev := &events.Event{
+				Kind:        events.KindUnlink,
+				SubKind:     2,
+				Op:          "unlink",
+				Pid:         1021,
+				Uid:         0,
+				Comm:        "dnf5",
+				Exe:         "/usr/bin/dnf5",
+				ExeVerified: false,
+				UserNS:      false,
+				InContainer: false,
+				ContainerID: "",
+				Filename:    fmt.Sprintf("/home/u/f%d", i),
+				TsNs:        uint64(base.Add(time.Duration(i) * time.Millisecond).UnixNano()),
+			}
+			for _, h := range en.Evaluate(ev) {
+				counts[h.ID]++
+			}
+		}
+		if counts["mass-file-deletion"] != 1 {
+			t.Fatalf("21: expected 1 mass-file-deletion hit for unverified /usr/bin/dnf5, got %d (all=%v)", counts["mass-file-deletion"], counts)
+		}
+	})
+
+	t.Run("22_dnf5_verified_in_container_fires", func(t *testing.T) {
+		en := NewEngine(defSet)
+		counts := make(map[string]int)
+		for i := 0; i < 101; i++ {
+			ev := &events.Event{
+				Kind:        events.KindUnlink,
+				SubKind:     2,
+				Op:          "unlink",
+				Pid:         1022,
+				Uid:         0,
+				Comm:        "dnf5",
+				Exe:         "/usr/bin/dnf5",
+				ExeVerified: true,
+				UserNS:      false,
+				InContainer: true,
+				ContainerID: "abc123",
+				Filename:    fmt.Sprintf("/home/u/f%d", i),
+				TsNs:        uint64(base.Add(time.Duration(i) * time.Millisecond).UnixNano()),
+			}
+			for _, h := range en.Evaluate(ev) {
+				counts[h.ID]++
+			}
+		}
+		if counts["mass-file-deletion"] != 1 {
+			t.Fatalf("22: expected 1 mass-file-deletion hit for verified /usr/bin/dnf5 in container, got %d (all=%v)", counts["mass-file-deletion"], counts)
 		}
 	})
 }

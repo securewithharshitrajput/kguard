@@ -25,6 +25,7 @@ func TestNotExeMassFileDeletion(t *testing.T) {
 				Pid:         4001,
 				Comm:        "dockerd",
 				Exe:         exe,
+				ExeVerified: exe != "",
 				ContainerID: containerID,
 				Filename:    fmt.Sprintf("f%d", i),
 				TsNs:        uint64(base.Add(time.Duration(i) * time.Millisecond).UnixNano()),
