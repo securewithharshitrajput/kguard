@@ -419,9 +419,7 @@ rules:
       group_by: pid
       match:
         event: unlink
-        # comm allowlists are spoofable; move to exe paths in the kernel batch
-        not_comm: [go, compile, link, gcc, ld, cargo, rustc, dpkg, apt, apt-get, systemd-udevd]
-        not_exe: [/usr/bin/dockerd, /usr/sbin/dockerd, /usr/bin/containerd, /usr/local/bin/containerd, /usr/bin/containerd-shim-runc-v2, /usr/local/bin/containerd-shim-runc-v2, /usr/bin/runc, /usr/sbin/runc, /usr/local/sbin/runc, /usr/bin/crun, /usr/bin/podman, /usr/bin/conmon, /usr/bin/rpm, /usr/bin/dnf5, /usr/bin/systemd-tmpfiles, /usr/lib/systemd/systemd-journald, /usr/libexec/packagekitd, /usr/bin/flatpak, /usr/libexec/flatpak-system-helper, /usr/lib/snapd/snapd]
+        not_exe: [/usr/bin/dockerd, /usr/sbin/dockerd, /usr/bin/containerd, /usr/local/bin/containerd, /usr/bin/containerd-shim-runc-v2, /usr/local/bin/containerd-shim-runc-v2, /usr/bin/runc, /usr/sbin/runc, /usr/local/sbin/runc, /usr/bin/crun, /usr/bin/podman, /usr/bin/conmon, /usr/bin/rpm, /usr/bin/dnf5, /usr/bin/systemd-tmpfiles, /usr/lib/systemd/systemd-journald, /usr/libexec/packagekitd, /usr/bin/flatpak, /usr/libexec/flatpak-system-helper, /usr/lib/snapd/snapd, /usr/lib/golang/bin/go, /usr/lib/golang/pkg/tool/linux_amd64/compile, /usr/lib/golang/pkg/tool/linux_amd64/link, /usr/bin/gcc, /usr/bin/ld.bfd, /usr/bin/dpkg, /usr/bin/apt, /usr/bin/apt-get, /usr/bin/udevadm]
 
   - id: namespace-escape-attempt
     description: Containerized process invoked setns or unshare with mount, PID, or network namespace flags.

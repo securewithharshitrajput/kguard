@@ -320,4 +320,58 @@ func TestTestHFalsePositives(t *testing.T) {
 			t.Fatalf("17: expected 0 mass-file-deletion hits for real host /usr/bin/dnf5, got %d (all=%v)", counts["mass-file-deletion"], counts)
 		}
 	})
+
+	t.Run("18_spoofed_go_tmp_fires", func(t *testing.T) {
+		en := NewEngine(defSet)
+		counts := make(map[string]int)
+		for i := 0; i < 101; i++ {
+			ev := &events.Event{
+				Kind:        events.KindUnlink,
+				SubKind:     2,
+				Op:          "unlink",
+				Pid:         1018,
+				Uid:         1000,
+				Comm:        "go",
+				Exe:         "/tmp/x/go",
+				UserNS:      false,
+				InContainer: false,
+				ContainerID: "",
+				Filename:    fmt.Sprintf("/home/u/f%d", i),
+				TsNs:        uint64(base.Add(time.Duration(i) * time.Millisecond).UnixNano()),
+			}
+			for _, h := range en.Evaluate(ev) {
+				counts[h.ID]++
+			}
+		}
+		if counts["mass-file-deletion"] != 1 {
+			t.Fatalf("18: expected 1 mass-file-deletion hit for spoofed /tmp/x/go, got %d (all=%v)", counts["mass-file-deletion"], counts)
+		}
+	})
+
+	t.Run("19_real_go_exe_no_fire", func(t *testing.T) {
+		en := NewEngine(defSet)
+		counts := make(map[string]int)
+		for i := 0; i < 101; i++ {
+			ev := &events.Event{
+				Kind:        events.KindUnlink,
+				SubKind:     2,
+				Op:          "unlink",
+				Pid:         1019,
+				Uid:         1000,
+				Comm:        "go",
+				Exe:         "/usr/lib/golang/bin/go",
+				UserNS:      false,
+				InContainer: false,
+				ContainerID: "",
+				Filename:    fmt.Sprintf("/home/u/f%d", i),
+				TsNs:        uint64(base.Add(time.Duration(i) * time.Millisecond).UnixNano()),
+			}
+			for _, h := range en.Evaluate(ev) {
+				counts[h.ID]++
+			}
+		}
+		if counts["mass-file-deletion"] != 0 {
+			t.Fatalf("19: expected 0 mass-file-deletion hits for real host /usr/lib/golang/bin/go, got %d (all=%v)", counts["mass-file-deletion"], counts)
+		}
+	})
 }

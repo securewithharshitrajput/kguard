@@ -25,3 +25,4 @@ bpf/vmlinux.h
 !testdata/*.jsonl
 !**/testdata/*.jsonl
 graphify-out/
+/kguard
